@@ -163,8 +163,38 @@ function WebpaySimulation({ order, result, busy, error, onDecision, onClose }) {
         </form>
         <aside className="webpay-summary"><p className="eyebrow">RESUMEN DE COMPRA</p><h2>Pedido #{order.id}</h2><p>Equipamiento de tu tienda BoxTrack</p><div><span>Total a pagar</span><strong>{total}</strong></div><small>Al ser una simulación, puedes elegir el resultado de la respuesta del pago.</small></aside>
       </div>}
+function WebpayResult({ order, onClose }) {
+  const isApproved = order.status === 'PAID';
+  const isRejected = order.status === 'CANCELLED';
+  const title = isApproved ? 'Pago aprobado' : isRejected ? 'Pago rechazado o anulado' : 'Pago pendiente de confirmación';
+  const message = isApproved
+    ? 'Webpay confirmó el pago. Tu pedido quedó registrado y el gimnasio preparará la entrega.'
+    : isRejected
+      ? 'Webpay no aprobó o se anuló la transacción. No se registró el pago.'
+      : 'No pudimos confirmar el resultado con Webpay. El pedido sigue pendiente; revisa tus pedidos antes de volver a pagar.';
+  return <section className="page-stack webpay-result-page">
+    <div className={`webpay-result surface-panel ${isApproved ? 'is-approved' : isRejected ? 'is-rejected' : 'is-pending'}`}>
+      <div className="webpay-result-icon">{isApproved ? <Check size={30} /> : <X size={30} />}</div>
+      <p className="eyebrow">RESULTADO DE WEBPAY</p>
+      <h1>{title}</h1>
+      <p>{message}</p>
+      <dl><div><dt>Pedido</dt><dd>#{order.id}</dd></div><div><dt>Monto</dt><dd>{priceFormat.format(order.total)}</dd></div></dl>
+      <button className="button primary-btn" onClick={onClose}>Volver a mis pedidos</button>
     </div>
   </section>;
+}
+
+function postToWebpay(url, token) {
+  const form = document.createElement('form');
+  form.method = 'POST';
+  form.action = url;
+  const tokenInput = document.createElement('input');
+  tokenInput.type = 'hidden';
+  tokenInput.name = 'token_ws';
+  tokenInput.value = token;
+  form.appendChild(tokenInput);
+  document.body.appendChild(form);
+  form.submit();
 }
 
 export function StorePage() {
@@ -174,6 +204,8 @@ export function StorePage() {
   const [products, setProducts] = useState([]);
   const [orders, setOrders] = useState([]);
   const [webpaySimulationAvailable, setWebpaySimulationAvailable] = useState(false);
+  const [onlinePaymentAvailable, setOnlinePaymentAvailable] = useState(false);
+  const [webpayAvailable, setWebpayAvailable] = useState(false);
   const [bankTransferInstructions, setBankTransferInstructions] = useState('');
   const [plans, setPlans] = useState([]);
   const [membership, setMembership] = useState(null);
@@ -193,6 +225,7 @@ export function StorePage() {
   const [webpayResult, setWebpayResult] = useState(null);
   const [webpayMembership, setWebpayMembership] = useState(null);
   const [membershipWebpayResult, setMembershipWebpayResult] = useState(null);
+  const [webpayResultOrder, setWebpayResultOrder] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -214,11 +247,33 @@ export function StorePage() {
       setWebpaySimulationAvailable(checkoutConfig.webpay_simulation_available);
       setBankTransferInstructions(checkoutConfig.bank_transfer_instructions || '');
       if (!checkoutConfig.webpay_simulation_available && paymentMethod === 'WEBPAY') setPaymentMethod('RESERVE');
+      setOnlinePaymentAvailable(checkoutConfig.mercado_pago_available);
+      setWebpayAvailable(checkoutConfig.webpay_available);
+      setBankTransferInstructions(checkoutConfig.bank_transfer_instructions || '');
+      if (!checkoutConfig.mercado_pago_available && paymentMethod === 'MERCADO_PAGO') setPaymentMethod('RESERVE');
+      if (!checkoutConfig.webpay_available && paymentMethod === 'WEBPAY') setPaymentMethod('RESERVE');
     } catch (requestError) { setError(getErrorMessage(requestError)); }
   };
 
   useEffect(() => { load(); }, []);
   useEffect(() => { localStorage.setItem('boxtrack.cart', JSON.stringify(cart)); }, [cart]);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const result = params.get('webpay_result');
+    const orderId = params.get('order');
+    if (result === 'complete' && orderId && /^\d+$/.test(orderId)) {
+      setTab('orders');
+      api.get(`/store/orders/${orderId}/`)
+        .then(async ({ data }) => {
+          setWebpayResultOrder(data);
+          await load();
+        })
+        .catch((requestError) => setError(getErrorMessage(requestError)));
+    } else if (result === 'error') {
+      setNotice('Webpay no pudo confirmar el resultado. Revisa tus pedidos antes de intentar nuevamente.');
+    }
+    if (result) window.history.replaceState({}, '', window.location.pathname);
+  }, []);
 
   const visibleProducts = useMemo(() => products.filter((product) =>
     (category === 'ALL' || product.category === category) &&
@@ -337,12 +392,17 @@ export function StorePage() {
         items: cart.map((item) => ({ product: item.id, quantity: item.quantity }))
       });
       setCart([]);
-      await load();
       if (paymentMethod === 'WEBPAY') {
-        setWebpayOrder(data);
-        setWebpayResult(null);
+        if (!data.webpay?.url || !data.webpay?.token) {
+          await load();
+          setTab('orders');
+          setError('Transbank no devolvió los datos para continuar el pago. Puedes retomarlo desde tus pedidos.');
+          return;
+        }
+        postToWebpay(data.webpay.url, data.webpay.token);
         return;
       }
+      await load();
       setTab('orders');
       if (paymentMethod === 'RESERVE') setNotice('Productos reservados para retiro en el gimnasio.');
       else setNotice('Pedido registrado. El gimnasio confirmará la transferencia antes del retiro.');
@@ -350,13 +410,16 @@ export function StorePage() {
     finally { setBusy(false); }
   };
 
-  const respondToWebpaySimulation = async (decision) => {
+  const continueWebpay = async (order) => {
     setBusy(true);
     setError('');
     try {
-      const { data } = await api.post(`/store/orders/${webpayOrder.id}/webpay-simulation/`, { decision });
-      setWebpayResult(data);
-      await load();
+      const { data } = await api.post(`/store/orders/${order.id}/webpay-launch/`);
+      if (!data.url || !data.token) {
+        setError('No se pudo recuperar el acceso a Webpay. Inténtalo nuevamente.');
+        return;
+      }
+      postToWebpay(data.url, data.token);
     } catch (requestError) { setError(getErrorMessage(requestError)); }
     finally { setBusy(false); }
   };
@@ -428,20 +491,12 @@ export function StorePage() {
   const pendingMembership = nextMembership?.status === 'PENDING' ? nextMembership : null;
   const bankTransferAvailable = Boolean(bankTransferInstructions.trim());
 
-  if (webpayOrder) {
-    return <WebpaySimulation
-      order={webpayOrder}
-      result={webpayResult}
-      busy={busy}
-      error={error}
-      onDecision={respondToWebpaySimulation}
-      onClose={() => {
-        setWebpayOrder(null);
-        setWebpayResult(null);
-        setError('');
-        setTab('orders');
-      }}
-    />;
+  if (webpayResultOrder) {
+    return <WebpayResult order={webpayResultOrder} onClose={() => {
+      setWebpayResultOrder(null);
+      setError('');
+      setTab('orders');
+    }} />;
   }
   if (webpayMembership) {
     return <MembershipWebpaySimulation
@@ -492,6 +547,26 @@ export function StorePage() {
     </section>}
 
     {(tab === 'orders' || tab === 'proofs') && <div className="order-list">{visibleOrders.length ? visibleOrders.map((order) => <article className="order-card surface-panel" key={order.id}><header><div><p className="eyebrow">PEDIDO #{order.id} · {new Date(order.created_at).toLocaleDateString('es-CL')}</p><h2>{isAdmin ? order.buyer_name : 'Tu pedido'}</h2></div><span className={`order-status order-${order.status.toLowerCase()}`}>{order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED' ? 'Comprobante en revisión' : order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'REJECTED' ? 'Comprobante rechazado' : order.status === 'PENDING' && order.payment_method === 'RESERVE' ? 'Reservado para retiro' : orderStatus[order.status]}</span></header><div className="order-items">{order.items.map((item) => <div key={item.id}><span>{item.quantity} × {item.product_name}</span><span>{priceFormat.format(item.subtotal)}</span></div>)}</div><footer><div><small>{order.payment_method === 'WEBPAY' ? 'Webpay · simulación' : order.payment_method === 'BANK_TRANSFER' ? 'Transferencia bancaria' : order.payment_method === 'RESERVE' ? 'Reserva para retiro' : 'Método de pago anterior'}</small><strong>{priceFormat.format(order.total)}</strong></div>{isAdmin && order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED' && <div className="proof-review-actions"><button className="button button-secondary" onClick={() => downloadProof(order)}><Download size={15} /> Ver comprobante</button><button className="button button-secondary" disabled={busyProofOrder === order.id} onClick={() => reviewProof(order, 'REJECT')}>Rechazar</button><button className="button primary-btn" disabled={busyProofOrder === order.id} onClick={() => reviewProof(order, 'APPROVE')}><Check size={15} /> Aprobar pago</button></div>}{order.user === user?.id && order.payment_method === 'BANK_TRANSFER' && order.status === 'PENDING' && order.proof_status !== 'SUBMITTED' && <div className="proof-upload-row"><div className="proof-upload-input"><Upload size={15} /><input type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp" aria-label="Seleccionar comprobante de transferencia" onChange={(event) => setProofFiles((current) => ({ ...current, [order.id]: event.target.files?.[0] || null }))} /><span>{proofFiles[order.id]?.name || (order.proof_status === 'REJECTED' ? 'Adjunta otro comprobante' : 'Adjuntar comprobante')}</span></div><button className="button primary-btn" disabled={!proofFiles[order.id] || busyProofOrder === order.id} onClick={() => uploadProof(order)}>{busyProofOrder === order.id ? 'Enviando...' : 'Enviar comprobante'}</button></div>}{order.user === user?.id && order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED' && <p className="proof-pending-note">Comprobante recibido. Tu solicitud está en revisión; recibirás una notificación al resolverse.</p>}{order.proof_status === 'REJECTED' && order.proof_review_note && <p className="notice notice-error proof-rejection-note">Motivo del rechazo: {order.proof_review_note}</p>}{isAdmin && order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'APPROVED' && <span className="proof-approved-note">Comprobante aprobado</span>}{isAdmin && <select className="control order-status-select" value={order.status} onChange={(event) => updateOrder(order, event.target.value)}>{Object.entries(orderStatus).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>}{order.payment_method === 'WEBPAY' && order.status === 'PENDING' && <button className="button primary-btn" onClick={() => { setWebpayOrder(order); setWebpayResult(null); }}>Completar pago de prueba</button>}</footer></article>) : <div className="surface-panel empty-state">{tab === 'proofs' ? 'No hay comprobantes pendientes de revisión.' : 'Todavía no hay pedidos.'}</div>}</div>}
+      <aside className="checkout-panel surface-panel"><p className="eyebrow">RESERVA Y PAGO</p><h2>Resumen del pedido</h2><label className="field-label"><span>Elige cómo continuar</span><select className="control" value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="RESERVE">Reservar para retirar y pagar en el gimnasio</option><option value="BANK_TRANSFER" disabled={!bankTransferInstructions.trim()}>Transferencia bancaria{bankTransferInstructions.trim() ? '' : ' (no configurada)'}</option><option value="MERCADO_PAGO" disabled={!onlinePaymentAvailable}>Mercado Pago: débito o crédito{onlinePaymentAvailable ? '' : ' (no configurado)'}</option><option value="WEBPAY" disabled={!webpayAvailable}>Webpay Plus{webpayAvailable ? '' : ' (no configurado)'}</option></select></label>{paymentMethod === 'BANK_TRANSFER' && <div className="bank-transfer-details"><strong>Datos para transferir</strong><p>{bankTransferInstructions}</p><small>El pedido queda reservado hasta que el gimnasio verifique la transferencia.</small></div>}{paymentMethod === 'RESERVE' && <p className="checkout-note payment-setup-note">Apartaremos el stock para que retires y pagues en el gimnasio.</p>}{paymentMethod === 'WEBPAY' && <p className="checkout-note">Serás redirigido a Webpay Plus para ingresar los datos de pago de forma segura.</p>}{!onlinePaymentAvailable && <p className="checkout-note">Mercado Pago requiere configuración del proveedor en el servidor.</p>}<div className="checkout-total"><span>Total</span><strong>{priceFormat.format(cartTotal)}</strong></div><button className="button primary-btn checkout-button" disabled={!cart.length || busy} onClick={checkout}>{busy ? 'Procesando...' : paymentMethod === 'MERCADO_PAGO' ? 'Pagar con Mercado Pago' : paymentMethod === 'WEBPAY' ? 'Pagar con Webpay' : paymentMethod === 'BANK_TRANSFER' ? 'Confirmar transferencia' : 'Reservar productos'}</button><p className="checkout-note">Pedidos con retiro en el gimnasio.</p></aside>
+    </div>}
+
+    {(tab === 'orders' || tab === 'proofs') && <div className="order-list">
+      {visibleOrders.length ? visibleOrders.map((order) => <article className="order-card surface-panel" key={order.id}>
+        <header><div><p className="eyebrow">PEDIDO #{order.id} · {new Date(order.created_at).toLocaleDateString('es-CL')}</p><h2>{isAdmin ? order.buyer_name : 'Tu pedido'}</h2></div><span className={`order-status order-${order.status.toLowerCase()}`}>{order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED' ? 'Comprobante en revisión' : order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'REJECTED' ? 'Comprobante rechazado' : order.status === 'PENDING' && order.payment_method === 'RESERVE' ? 'Reservado para retiro' : orderStatus[order.status]}</span></header>
+        <div className="order-items">{order.items.map((item) => <div key={item.id}><span>{item.quantity} × {item.product_name}</span><span>{priceFormat.format(item.subtotal)}</span></div>)}</div>
+        <footer>
+          <div><small>{order.payment_method === 'MERCADO_PAGO' ? 'Mercado Pago · débito/crédito' : order.payment_method === 'WEBPAY' ? 'Webpay Plus' : order.payment_method === 'BANK_TRANSFER' ? 'Transferencia bancaria' : 'Reserva para retiro'}</small><strong>{priceFormat.format(order.total)}</strong></div>
+          {isAdmin && order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED' && <div className="proof-review-actions"><button className="button button-secondary" onClick={() => downloadProof(order)}><Download size={15} /> Ver comprobante</button><button className="button button-secondary" disabled={busyProofOrder === order.id} onClick={() => reviewProof(order, 'REJECT')}>Rechazar</button><button className="button primary-btn" disabled={busyProofOrder === order.id} onClick={() => reviewProof(order, 'APPROVE')}><Check size={15} /> Aprobar pago</button></div>}
+          {order.user === user?.id && order.payment_method === 'BANK_TRANSFER' && order.status === 'PENDING' && order.proof_status !== 'SUBMITTED' && <div className="proof-upload-row"><div className="proof-upload-input"><Upload size={15} /><input type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp" aria-label="Seleccionar comprobante de transferencia" onChange={(event) => setProofFiles((current) => ({ ...current, [order.id]: event.target.files?.[0] || null }))} /><span>{proofFiles[order.id]?.name || (order.proof_status === 'REJECTED' ? 'Adjunta otro comprobante' : 'Adjuntar comprobante')}</span></div><button className="button primary-btn" disabled={!proofFiles[order.id] || busyProofOrder === order.id} onClick={() => uploadProof(order)}>{busyProofOrder === order.id ? 'Enviando...' : 'Enviar comprobante'}</button></div>}
+          {order.user === user?.id && order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED' && <p className="proof-pending-note">Comprobante recibido. Tu solicitud está en revisión; recibirás una notificación al resolverse.</p>}
+          {order.proof_status === 'REJECTED' && order.proof_review_note && <p className="notice notice-error proof-rejection-note">Motivo del rechazo: {order.proof_review_note}</p>}
+          {isAdmin && order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'APPROVED' && <span className="proof-approved-note">Comprobante aprobado</span>}
+          {isAdmin && <select className="control order-status-select" value={order.status} onChange={(event) => updateOrder(order, event.target.value)}>{Object.entries(orderStatus).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>}
+          {order.user === user?.id && order.payment_method === 'WEBPAY' && order.status === 'PENDING' && <button className="button primary-btn" disabled={busy} onClick={() => continueWebpay(order)}>Continuar en Webpay</button>}
+          {order.payment_method === 'MERCADO_PAGO' && order.checkout_url && order.status === 'PENDING' && <a className="button primary-btn" href={order.checkout_url}>Completar pago</a>}
+        </footer>
+      </article>) : <div className="surface-panel empty-state">{tab === 'proofs' ? 'No hay comprobantes pendientes de revisión.' : 'Todavía no hay pedidos.'}</div>}
+    </div>}
     {productEditor && <ProductDialog product={productEditor.id ? productEditor : undefined} onClose={() => setProductEditor(null)} onSave={saveProduct} busy={busy} error={error} />}
     {transferEditorOpen && <TransferInstructionsDialog value={bankTransferInstructions} onClose={() => setTransferEditorOpen(false)} onSave={saveTransferInstructions} busy={busy} error={error} />}
     {selectedPlan && <PlanPurchaseDialog plan={selectedPlan} onClose={() => setSelectedPlan(null)} onSubmit={requestPlan} busy={busy} error={error} bankTransferAvailable={bankTransferAvailable} bankTransferInstructions={bankTransferInstructions} webpayAvailable={webpaySimulationAvailable} />}

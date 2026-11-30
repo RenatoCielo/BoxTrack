@@ -140,6 +140,7 @@ SPANISH_COLUMN_NAMES = {
     'payment_method': 'metodo_pago',
     'payment_status': 'estado_pago',
     'payment_reference': 'referencia_pago',
+    'webpay_session_id': 'id_sesion_webpay',
     'checkout_url': 'url_pago',
     'payment_proof': 'comprobante_pago',
     'cancel_at_period_end': 'cancelar_al_final_periodo',
