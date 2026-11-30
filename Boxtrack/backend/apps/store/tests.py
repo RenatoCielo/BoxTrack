@@ -138,14 +138,14 @@ class StoreTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_online_checkout_requires_real_provider_configuration(self):
+    def test_mercado_pago_checkout_is_no_longer_available(self):
         self.client.force_authenticate(user=self.athlete)
         response = self.client.post(reverse('store-orders'), {
             'payment_method': 'MERCADO_PAGO',
             'items': [{'product': self.product.pk, 'quantity': 1}],
         }, format='json')
 
-        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertFalse(Order.objects.exists())
 
     def create_webpay_order(self):
@@ -459,11 +459,11 @@ class StoreTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_expired_online_checkout_releases_stock(self):
+    def test_expired_webpay_checkout_releases_stock(self):
         order = Order.objects.create(
             club=self.club,
             user=self.athlete,
-            payment_method='MERCADO_PAGO',
+            payment_method='WEBPAY',
             expires_at=timezone.now() - timedelta(minutes=1),
             total=Decimal('90000'),
         )

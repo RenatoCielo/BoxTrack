@@ -1,7 +1,6 @@
 from django.urls import path
 
 from apps.store.views import (
-    MercadoPagoWebhookView,
     OrderDetailView,
     OrderListCreateView,
     OrderPaymentProofDownloadView,

@@ -74,6 +74,7 @@ class Order(SpanishSchemaModel):
         ('CANCELLED', 'Cancelada'),
     ]
     PAYMENT_METHOD_CHOICES = [
+        ('WEBPAY', 'Webpay (simulación)'),
         ('MERCADO_PAGO', 'Mercado Pago'),
         ('WEBPAY', 'Webpay'),
         ('BANK_TRANSFER', 'Transferencia'),

@@ -1,12 +1,18 @@
-from django.db.models import Prefetch
+from datetime import date, timedelta
+
+from django.db.models import Count, Prefetch, Q
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, permissions, serializers
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.clubs.models import Club, Plan, PublicSiteSettings
 from apps.clubs.serializers import PublicClubDetailSerializer, PublicClubListSerializer
 from apps.competitions.models import FightAgreement, FightBout
+from apps.trainings.models import Training
+from apps.trainings.views import ensure_upcoming_weekly_trainings
 
 
 class PublicClubUpdateSerializer(serializers.ModelSerializer):
@@ -65,6 +71,50 @@ class PublicClubDetailView(generics.RetrieveAPIView):
         ).prefetch_related(
             Prefetch('plans', queryset=active_plans, to_attr='active_public_plans')
         )
+
+
+class PublicClubScheduleView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request, club_id):
+        club = get_object_or_404(
+            Club,
+            pk=club_id,
+            verification_status='APPROVED',
+            is_public=True,
+            is_active=True,
+        )
+        start_value = request.query_params.get('start')
+        end_value = request.query_params.get('end')
+        try:
+            start_date = date.fromisoformat(start_value) if start_value else timezone.localdate()
+            end_date = date.fromisoformat(end_value) if end_value else start_date + timedelta(days=6)
+        except (TypeError, ValueError):
+            raise ValidationError({'date': 'Usa fechas válidas con formato YYYY-MM-DD.'})
+        if end_date < start_date:
+            raise ValidationError({'end': 'La fecha final debe ser posterior a la inicial.'})
+        if (end_date - start_date).days > 30:
+            raise ValidationError({'date': 'La agenda pública permite consultar hasta 31 días a la vez.'})
+
+        ensure_upcoming_weekly_trainings(club.id)
+        trainings = Training.objects.filter(
+            club=club,
+            status='SCHEDULED',
+            scheduled_date__range=(start_date, end_date),
+        ).annotate(
+            reserved_count=Count('reservations', filter=Q(reservations__status='RESERVED'))
+        ).order_by('scheduled_date', 'start_time', 'id')
+        return Response([{
+            'id': training.id,
+            'title': training.title,
+            'activity_type': training.activity_type,
+            'activity_label': training.get_activity_type_display(),
+            'scheduled_date': training.scheduled_date,
+            'start_time': training.start_time,
+            'duration_minutes': training.duration_minutes,
+            'capacity': training.capacity,
+            'reserved_count': training.reserved_count,
+        } for training in trainings])
 
 
 class PublicSiteOverviewView(APIView):

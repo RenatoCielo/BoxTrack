@@ -45,7 +45,7 @@ export function PublicHomePage() {
         <div className="public-hero-copy">
           <p className="eyebrow">TU PRÓXIMO ROUND COMIENZA AQUÍ</p>
           <h1>Encuentra tu gimnasio.<br /><em>Empieza a entrenar.</em></h1>
-          <p>BoxTrack conecta a quienes quieren aprender boxeo con gimnasios que comparten su información y planes. Conoce las opciones, revisa qué incluye cada plan y contacta directamente al club.</p>
+          <p>BoxTrack conecta a quienes quieren aprender boxeo con gimnasios que comparten sus horarios, clases y planes. Compara opciones y contacta directamente al club que mejor se adapte a ti.</p>
           <a className="button primary-btn" href="#gimnasios">Explorar gimnasios <ArrowRight size={16} /></a>
           <Link className="button button-secondary" to="/login?registro=club">¿Tienes un gimnasio? Súmate</Link>
         </div>
@@ -110,7 +110,7 @@ export function PublicHomePage() {
                 <div className="public-club-copy">
                   <h3>{club.name}</h3>
                   {club.address && <p><MapPin size={14} />{club.address}</p>}
-                  <Link to={`/gimnasios/${club.id}`} className="public-club-link">Ver gimnasio <ArrowRight size={15} /></Link>
+                  <Link to={`/gimnasios/${club.id}`} className="public-club-link">Horarios y planes <ArrowRight size={15} /></Link>
                 </div>
               </article>
             ))}

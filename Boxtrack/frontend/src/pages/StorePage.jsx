@@ -58,6 +58,111 @@ function TransferInstructionsDialog({ value, onClose, onSave, busy, error }) {
   </section></div>;
 }
 
+function PlanPurchaseDialog({ plan, onClose, onSubmit, busy, error, bankTransferAvailable, bankTransferInstructions, webpayAvailable }) {
+  const [proof, setProof] = useState(null);
+  const [fileError, setFileError] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState(bankTransferAvailable ? 'BANK_TRANSFER' : 'WEBPAY');
+  const submit = (event) => {
+    event.preventDefault();
+    if (paymentMethod === 'BANK_TRANSFER' && !proof) {
+      setFileError('Adjunta el comprobante de transferencia para continuar.');
+      return;
+    }
+    if (proof && proof.size > 5 * 1024 * 1024) {
+      setFileError('El comprobante no puede superar los 5 MB.');
+      return;
+    }
+    onSubmit(plan, paymentMethod, proof);
+  };
+  return <div className="modal-scrim" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}>
+    <section className="form-dialog" role="dialog" aria-modal="true" aria-labelledby="plan-purchase-title">
+      <header className="dialog-heading"><div><p className="eyebrow">SOLICITUD DE PLAN</p><h2 id="plan-purchase-title">{plan.name}</h2><p className="page-description">{priceFormat.format(plan.price)} · {plan.duration} · {plan.classes_per_week == null ? 'Clases ilimitadas' : `${plan.classes_per_week} por semana`}</p></div><button className="icon-button dialog-close" onClick={onClose} disabled={busy} aria-label="Cerrar"><X size={19} /></button></header>
+      <form className="resource-form" onSubmit={submit}>
+        <label className="field-label"><span>Método de pago</span><select className="control" value={paymentMethod} onChange={(event) => { setPaymentMethod(event.target.value); setFileError(''); }}><option value="BANK_TRANSFER" disabled={!bankTransferAvailable}>Transferencia bancaria{bankTransferAvailable ? '' : ' (no configurada)'}</option><option value="WEBPAY" disabled={!webpayAvailable}>Webpay (simulación de prueba){webpayAvailable ? '' : ' (solo desarrollo)'}</option></select></label>
+        {paymentMethod === 'BANK_TRANSFER'
+          ? <><div className="bank-transfer-details"><strong>Datos para transferir</strong><p>{bankTransferInstructions}</p></div><p className="checkout-note">Adjunta el comprobante. El gimnasio revisará el pago y aprobará la solicitud antes de activar el plan.</p><label className="field-label"><span>Comprobante de transferencia *</span><input className="control" type="file" required accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp" onChange={(event) => { setFileError(''); setProof(event.target.files?.[0] || null); }} /><small>PDF o imagen, máximo 5 MB.</small></label></>
+          :           <p className="checkout-note">Webpay está en modo simulación: no se realizará ningún cobro real. Luego del pago de prueba, el gimnasio deberá aprobar tu plan.</p>}
+        {(fileError || error) && <div className="notice notice-error" role="alert">{fileError || error}</div>}
+        <footer className="dialog-actions"><button type="button" className="button button-secondary" disabled={busy} onClick={onClose}>Cancelar</button><button className="button primary-btn" disabled={busy || (!bankTransferAvailable && !webpayAvailable)}>{busy ? 'Procesando...' : paymentMethod === 'WEBPAY' ? 'Continuar a Webpay de prueba' : <><Upload size={16} /> Pagar y enviar comprobante</>}</button></footer>
+      </form>
+    </section>
+  </div>;
+}
+
+function MembershipWebpaySimulation({ membership, result, busy, error, onDecision, onClose }) {
+  return <section className="page-stack webpay-page">
+    <header className="page-heading"><div><p className="eyebrow">ENTORNO DE PRUEBA</p><h1>Pago de plan con Webpay</h1><p className="page-description">Esta es una simulación; no se realizará ningún cobro real.</p></div>{!result && <button className="button button-secondary" onClick={onClose}>Volver a planes</button>}</header>
+    <div className="webpay-window surface-panel">
+      <header className="webpay-header"><span className="webpay-logo">webpay <b>plus</b></span><span>Transacción de prueba</span></header>
+      {result ? <div className={`webpay-result ${result.payment_status === 'PAID' ? 'is-approved' : 'is-rejected'}`}>
+        <div className="webpay-result-icon">{result.payment_status === 'PAID' ? <Check size={30} /> : <X size={30} />}</div>
+        <p className="eyebrow">RESULTADO DE LA TRANSACCIÓN</p>
+        <h2>{result.payment_status === 'PAID' ? 'Pago de prueba aprobado' : 'Pago de prueba rechazado'}</h2>
+        <p>{result.payment_status === 'PAID' ? 'El gimnasio debe revisar y aprobar tu plan antes de activarlo.' : 'No se realizó ningún cobro. Puedes volver a intentar el pago desde tus planes.'}</p>
+        <dl><div><dt>Plan</dt><dd>{membership.plan_name}</dd></div><div><dt>Monto</dt><dd>{priceFormat.format(membership.price_at_signup)}</dd></div><div><dt>Estado</dt><dd>{result.payment_status === 'PAID' ? 'Pagado (prueba)' : 'Rechazado (prueba)'}</dd></div></dl>
+        <button className="button primary-btn" onClick={onClose}>Volver a mis planes</button>
+      </div> : <div className="webpay-result">
+        <div className="webpay-result-icon"><Check size={30} /></div>
+        <p className="eyebrow">PAGO DE PRUEBA</p>
+        <h2>{membership.plan_name}</h2>
+        <p>Selecciona una respuesta simulada. No ingreses datos de tarjeta ni se procesará un cargo.</p>
+        <dl><div><dt>Solicitud</dt><dd>#{membership.id}</dd></div><div><dt>Monto</dt><dd>{priceFormat.format(membership.price_at_signup)}</dd></div></dl>
+        {error && <div className="notice notice-error" role="alert">{error}</div>}
+        <div className="webpay-decisions"><button className="button primary-btn" disabled={busy} onClick={() => onDecision('APPROVE')}>{busy ? 'Procesando...' : 'Aprobar pago de prueba'}</button><button className="button button-secondary" disabled={busy} onClick={() => onDecision('REJECT')}>Rechazar pago de prueba</button></div>
+      </div>}
+    </div>
+  </section>;
+}
+
+function WebpaySimulation({ order, result, busy, error, onDecision, onClose }) {
+  const [card, setCard] = useState({ number: '', holder: '', expiry: '', cvv: '' });
+  const total = priceFormat.format(order.total);
+
+  const handleSubmit = (event) => {
+    event.preventDefault();
+    onDecision(event.nativeEvent.submitter.value);
+  };
+
+  const updateCard = (event) => {
+    const { name, value } = event.target;
+    if (name === 'number') {
+      setCard((current) => ({ ...current, number: value.replace(/\D/g, '').slice(0, 19) }));
+    } else if (name === 'expiry') {
+      const digits = value.replace(/\D/g, '').slice(0, 4);
+      setCard((current) => ({ ...current, expiry: digits.length > 2 ? `${digits.slice(0, 2)}/${digits.slice(2)}` : digits }));
+    } else if (name === 'cvv') {
+      setCard((current) => ({ ...current, cvv: value.replace(/\D/g, '').slice(0, 4) }));
+    } else {
+      setCard((current) => ({ ...current, [name]: value }));
+    }
+  };
+
+  return <section className="page-stack webpay-page">
+    <header className="page-heading"><div><p className="eyebrow">ENTORNO DE PRUEBA</p><h1>Pago con Webpay</h1><p className="page-description">Simulación segura: no se realizará ningún cobro real.</p></div>{!result && <button className="button button-secondary" onClick={onClose}>Volver a mis pedidos</button>}</header>
+    <div className="webpay-window surface-panel">
+      <header className="webpay-header"><span className="webpay-logo">webpay <b>plus</b></span><span>Transacción segura · Simulación</span></header>
+      {result ? <div className={`webpay-result ${result.status === 'PAID' ? 'is-approved' : 'is-rejected'}`}>
+        <div className="webpay-result-icon">{result.status === 'PAID' ? <Check size={30} /> : <X size={30} />}</div>
+        <p className="eyebrow">RESULTADO DE LA TRANSACCIÓN</p>
+        <h2>{result.status === 'PAID' ? 'Pago aprobado' : 'Pago rechazado'}</h2>
+        <p>{result.status === 'PAID' ? 'Tu pago de prueba fue aprobado. El pedido quedó registrado como pagado.' : 'La respuesta de prueba fue rechazada. No se realizó ningún cobro y el stock quedó liberado.'}</p>
+        <dl><div><dt>Pedido</dt><dd>#{result.id}</dd></div><div><dt>Monto</dt><dd>{priceFormat.format(result.total)}</dd></div><div><dt>Referencia</dt><dd>{result.payment_reference}</dd></div></dl>
+        <button className="button primary-btn" onClick={onClose}>Volver a mis pedidos</button>
+      </div> : <div className="webpay-content">
+        <form className="webpay-form" onSubmit={handleSubmit}>
+          <div className="webpay-form-heading"><div><p className="eyebrow">DATOS DE PAGO DE PRUEBA</p><h2>Tarjeta de crédito o débito</h2></div><span className="webpay-card-mark">VISA</span></div>
+          <label className="field-label"><span>Número de tarjeta</span><input className="control" name="number" inputMode="numeric" autoComplete="off" placeholder="1234 5678 9012 3456" value={card.number} onChange={updateCard} required minLength="13" maxLength="19" pattern="[0-9]{13,19}" title="Ingresa entre 13 y 19 dígitos, sin espacios." /></label>
+          <label className="field-label"><span>Nombre del titular</span><input className="control" name="holder" autoComplete="off" placeholder="Nombre como aparece en la tarjeta" value={card.holder} onChange={updateCard} required /></label>
+          <div className="webpay-card-fields">
+            <label className="field-label"><span>Vencimiento</span><input className="control" name="expiry" inputMode="numeric" autoComplete="off" placeholder="MM/AA" value={card.expiry} onChange={updateCard} required pattern="(0[1-9]|1[0-2])/[0-9]{2}" title="Usa el formato MM/AA." /></label>
+            <label className="field-label"><span>CVV</span><input className="control" name="cvv" inputMode="numeric" autoComplete="off" placeholder="123" value={card.cvv} onChange={updateCard} required minLength="3" maxLength="4" pattern="[0-9]{3,4}" title="Ingresa 3 o 4 dígitos." /></label>
+          </div>
+          {error && <div className="notice notice-error">{error}</div>}
+          <div className="webpay-decisions"><button className="button primary-btn" name="decision" value="APPROVE" disabled={busy}>{busy ? 'Enviando respuesta...' : 'Aprobar pago de prueba'}</button><button className="button button-secondary" name="decision" value="REJECT" disabled={busy}>Rechazar pago de prueba</button></div>
+          <p className="webpay-privacy-note">La tarjeta se valida solo en este formulario. Sus datos no se envían ni se guardan.</p>
+        </form>
+        <aside className="webpay-summary"><p className="eyebrow">RESUMEN DE COMPRA</p><h2>Pedido #{order.id}</h2><p>Equipamiento de tu tienda BoxTrack</p><div><span>Total a pagar</span><strong>{total}</strong></div><small>Al ser una simulación, puedes elegir el resultado de la respuesta del pago.</small></aside>
+      </div>}
 function WebpayResult({ order, onClose }) {
   const isApproved = order.status === 'PAID';
   const isRejected = order.status === 'CANCELLED';
@@ -95,11 +200,15 @@ function postToWebpay(url, token) {
 export function StorePage() {
   const { user } = useAuth();
   const isAdmin = user?.role === 'ADMIN';
+  const isAthlete = user?.role === 'ATHLETE';
   const [products, setProducts] = useState([]);
   const [orders, setOrders] = useState([]);
+  const [webpaySimulationAvailable, setWebpaySimulationAvailable] = useState(false);
   const [onlinePaymentAvailable, setOnlinePaymentAvailable] = useState(false);
   const [webpayAvailable, setWebpayAvailable] = useState(false);
   const [bankTransferInstructions, setBankTransferInstructions] = useState('');
+  const [plans, setPlans] = useState([]);
+  const [membership, setMembership] = useState(null);
   const [cart, setCart] = useState(() => {
     try { return JSON.parse(localStorage.getItem('boxtrack.cart') || '[]'); } catch { return []; }
   });
@@ -107,10 +216,15 @@ export function StorePage() {
   const [query, setQuery] = useState('');
   const [tab, setTab] = useState('catalog');
   const [productEditor, setProductEditor] = useState(null);
+  const [selectedPlan, setSelectedPlan] = useState(null);
   const [transferEditorOpen, setTransferEditorOpen] = useState(false);
   const [proofFiles, setProofFiles] = useState({});
   const [busyProofOrder, setBusyProofOrder] = useState(null);
   const [paymentMethod, setPaymentMethod] = useState('RESERVE');
+  const [webpayOrder, setWebpayOrder] = useState(null);
+  const [webpayResult, setWebpayResult] = useState(null);
+  const [webpayMembership, setWebpayMembership] = useState(null);
+  const [membershipWebpayResult, setMembershipWebpayResult] = useState(null);
   const [webpayResultOrder, setWebpayResultOrder] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -119,13 +233,20 @@ export function StorePage() {
   const load = async () => {
     setError('');
     try {
-      const [productRows, orderRows, checkoutConfig] = await Promise.all([
+      const [productRows, orderRows, checkoutConfig, planRows, membershipRow] = await Promise.all([
         readCollection('/store/products/'),
         readCollection('/store/orders/'),
-        api.get('/store/checkout-config/').then((response) => response.data)
+        api.get('/store/checkout-config/').then((response) => response.data),
+        isAthlete ? readCollection('/clubs/plans/') : Promise.resolve([]),
+        isAthlete ? api.get('/clubs/memberships/mine/').then((response) => response.data) : Promise.resolve(null)
       ]);
       setProducts(productRows);
       setOrders(orderRows);
+      setPlans(planRows);
+      setMembership(membershipRow);
+      setWebpaySimulationAvailable(checkoutConfig.webpay_simulation_available);
+      setBankTransferInstructions(checkoutConfig.bank_transfer_instructions || '');
+      if (!checkoutConfig.webpay_simulation_available && paymentMethod === 'WEBPAY') setPaymentMethod('RESERVE');
       setOnlinePaymentAvailable(checkoutConfig.mercado_pago_available);
       setWebpayAvailable(checkoutConfig.webpay_available);
       setBankTransferInstructions(checkoutConfig.bank_transfer_instructions || '');
@@ -188,11 +309,72 @@ export function StorePage() {
   };
 
   const addToCart = (product) => {
-    setCart((current) => {
-      const existing = current.find((item) => item.id === product.id);
-      if (existing) return current.map((item) => item.id === product.id ? { ...item, quantity: Math.min(item.quantity + 1, product.stock) } : item);
-      return [...current, { id: product.id, name: product.name, price: product.price, stock: product.stock, quantity: 1 }];
-    });
+    const existing = cart.find((item) => item.id === product.id);
+    if (existing && existing.quantity >= product.stock) {
+      setNotice(`No quedan más unidades de ${product.name} disponibles.`);
+      return;
+    }
+    setNotice(`${product.name} se agregó al carrito.`);
+    setCart(existing
+      ? cart.map((item) => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item)
+      : [...cart, { id: product.id, name: product.name, price: product.price, stock: product.stock, quantity: 1 }]);
+  };
+
+  const requestPlan = async (plan, method, proof) => {
+    setBusy(true);
+    setError('');
+    const formData = new FormData();
+    formData.append('plan', plan.id);
+    formData.append('payment_method', method);
+    if (proof) formData.append('proof', proof);
+    try {
+      const { data } = await api.post('/clubs/memberships/request/', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+      setSelectedPlan(null);
+      await load();
+      if (method === 'WEBPAY') {
+        setWebpayMembership(data);
+        setMembershipWebpayResult(null);
+      } else {
+        setNotice(data.detail);
+      }
+      setTab('plans');
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const respondToMembershipWebpaySimulation = async (decision) => {
+    setBusy(true);
+    setError('');
+    try {
+      const { data } = await api.post(`/clubs/memberships/${webpayMembership.id}/webpay-simulation/`, { decision });
+      setMembershipWebpayResult(data);
+      await load();
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cancelMembership = async (cancel) => {
+    setBusy(true);
+    setError('');
+    try {
+      const { data } = await api.post('/clubs/memberships/cancel/', { cancel });
+      await load();
+      setNotice(cancel
+        ? `Tu plan seguirá vigente hasta el ${new Date(`${data.expires_on}T12:00:00`).toLocaleDateString('es-CL')}.`
+        : 'Se revirtió la cancelación de tu plan.');
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const changeQuantity = (productId, delta) => setCart((current) => current.flatMap((item) => {
@@ -222,8 +404,7 @@ export function StorePage() {
       }
       await load();
       setTab('orders');
-      if (data.checkout_url) window.location.assign(data.checkout_url);
-      else if (paymentMethod === 'RESERVE') setNotice('Productos reservados para retiro en el gimnasio.');
+      if (paymentMethod === 'RESERVE') setNotice('Productos reservados para retiro en el gimnasio.');
       else setNotice('Pedido registrado. El gimnasio confirmará la transferencia antes del retiro.');
     } catch (requestError) { setError(getErrorMessage(requestError)); }
     finally { setBusy(false); }
@@ -304,6 +485,11 @@ export function StorePage() {
     ? orders.filter((order) => order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED')
     : orders;
   const pendingProofCount = orders.filter((order) => order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED').length;
+  const currentMembership = membership?.status === 'ACTIVE' ? membership : null;
+  const nextMembership = membership?.next_membership
+    || (['PENDING', 'SCHEDULED'].includes(membership?.status) ? membership : null);
+  const pendingMembership = nextMembership?.status === 'PENDING' ? nextMembership : null;
+  const bankTransferAvailable = Boolean(bankTransferInstructions.trim());
 
   if (webpayResultOrder) {
     return <WebpayResult order={webpayResultOrder} onClose={() => {
@@ -312,11 +498,26 @@ export function StorePage() {
       setTab('orders');
     }} />;
   }
+  if (webpayMembership) {
+    return <MembershipWebpaySimulation
+      membership={webpayMembership}
+      result={membershipWebpayResult}
+      busy={busy}
+      error={error}
+      onDecision={respondToMembershipWebpaySimulation}
+      onClose={() => {
+        setWebpayMembership(null);
+        setMembershipWebpayResult(null);
+        setError('');
+        setTab('plans');
+      }}
+    />;
+  }
 
   return <section className="page-stack">
     <header className="page-heading"><div><p className="eyebrow">EQUIPAMIENTO Y COMPLEMENTOS</p><h1>Tienda del gimnasio</h1><p className="page-description">Productos, stock y pedidos de tu club.</p></div>{isAdmin && <div className="heading-actions"><button className="button button-secondary" onClick={() => setTransferEditorOpen(true)}>Datos de transferencia</button><button className="button primary-btn" onClick={() => setProductEditor({})}><Plus size={16} /> Agregar producto</button></div>}</header>
-    <div className="store-tabs"><button className={tab === 'catalog' ? 'active' : ''} onClick={() => setTab('catalog')}><ShoppingBag size={16} /> Catálogo</button><button className={tab === 'cart' ? 'active' : ''} onClick={() => setTab('cart')}><ShoppingCart size={16} /> Carrito <span>{cartCount}</span></button><button className={tab === 'orders' ? 'active' : ''} onClick={() => setTab('orders')}><Package size={16} /> Pedidos</button>{isAdmin && <button className={tab === 'proofs' ? 'active' : ''} onClick={() => setTab('proofs')}><FileCheck2 size={16} /> Comprobantes <span>{pendingProofCount}</span></button>}</div>
-    {notice && <div className="notice notice-success">{notice}<button className="icon-button" onClick={() => setNotice('')} aria-label="Cerrar aviso"><X size={15} /></button></div>}
+    <div className="store-tabs"><button className={tab === 'catalog' ? 'active' : ''} onClick={() => setTab('catalog')}><ShoppingBag size={16} /> Catálogo</button><button className={tab === 'cart' ? 'active' : ''} onClick={() => setTab('cart')}><ShoppingCart size={16} /> Carrito <span>{cartCount}</span></button><button className={tab === 'orders' ? 'active' : ''} onClick={() => setTab('orders')}><Package size={16} /> Pedidos</button>{isAthlete && <button className={tab === 'plans' ? 'active' : ''} onClick={() => setTab('plans')}><FileCheck2 size={16} /> Planes</button>}{isAdmin && <button className={tab === 'proofs' ? 'active' : ''} onClick={() => setTab('proofs')}><FileCheck2 size={16} /> Comprobantes <span>{pendingProofCount}</span></button>}</div>
+    {notice && <div className="notice notice-success" role="status">{notice}<button className="icon-button" onClick={() => setNotice('')} aria-label="Cerrar aviso"><X size={15} /></button></div>}
     {error && <div className="notice notice-error">{error}</div>}
 
     {tab === 'catalog' && <>
@@ -328,6 +529,24 @@ export function StorePage() {
     </>}
 
     {tab === 'cart' && <div className="checkout-layout"><section className="cart-lines surface-panel"><div className="section-heading"><div><p className="eyebrow">TU SELECCIÓN</p><h2>Carrito</h2></div></div>{cart.length ? cart.map((item) => <div className="cart-line" key={item.id}><div className="cart-product-mark"><Package size={18} /></div><div className="cart-product-name"><strong>{item.name}</strong><span>{priceFormat.format(item.price)} c/u</span></div><div className="quantity-stepper"><button onClick={() => changeQuantity(item.id, -1)} aria-label="Quitar una unidad"><Minus size={14} /></button><span>{item.quantity}</span><button onClick={() => changeQuantity(item.id, 1)} disabled={item.quantity >= item.stock} aria-label="Agregar una unidad"><Plus size={14} /></button></div><strong className="cart-subtotal">{priceFormat.format(Number(item.price) * item.quantity)}</strong><button className="icon-button delete-action" onClick={() => setCart((current) => current.filter((product) => product.id !== item.id))} aria-label={`Quitar ${item.name}`}><Trash2 size={16} /></button></div>) : <div className="empty-state">Tu carrito está vacío. Agrega productos del catálogo.</div>}</section>
+      <aside className="checkout-panel surface-panel"><p className="eyebrow">RESERVA Y PAGO</p><h2>Resumen del pedido</h2><label className="field-label"><span>Elige cómo continuar</span><select className="control" value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="RESERVE">Reservar para retirar y pagar en el gimnasio</option><option value="BANK_TRANSFER" disabled={!bankTransferInstructions.trim()}>Transferencia bancaria{bankTransferInstructions.trim() ? '' : ' (no configurada)'}</option><option value="WEBPAY" disabled={!webpaySimulationAvailable}>Webpay (simulación){webpaySimulationAvailable ? '' : ' (solo disponible en desarrollo)'}</option></select></label>{paymentMethod === 'BANK_TRANSFER' && <div className="bank-transfer-details"><strong>Datos para transferir</strong><p>{bankTransferInstructions}</p><small>El pedido queda reservado hasta que el gimnasio verifique la transferencia.</small></div>}{paymentMethod === 'RESERVE' && <p className="checkout-note payment-setup-note">Apartaremos el stock para que retires y pagues en el gimnasio.</p>}{paymentMethod === 'WEBPAY' && <p className="checkout-note">Simulación de Webpay: ingresa datos de prueba y selecciona si la respuesta del pago se aprueba o rechaza. No se realiza un cobro real.</p>}<div className="checkout-total"><span>Total</span><strong>{priceFormat.format(cartTotal)}</strong></div><button className="button primary-btn checkout-button" disabled={!cart.length || busy} onClick={checkout}>{busy ? 'Procesando...' : paymentMethod === 'WEBPAY' ? 'Continuar a Webpay' : paymentMethod === 'BANK_TRANSFER' ? 'Confirmar transferencia' : 'Reservar productos'}</button><p className="checkout-note">Pedidos con retiro en el gimnasio.</p></aside>
+    </div>}
+
+    {tab === 'plans' && isAthlete && <section className="store-plan-section">
+      <header className="section-heading"><div><p className="eyebrow">ENTRENAMIENTO</p><h2>Planes del gimnasio</h2><p>Compra y renueva tu plan con transferencia o Webpay de prueba.</p></div></header>
+      {currentMembership && <div className="member-plan-summary"><div><p className="eyebrow">TU PLAN ACTIVO</p><h2>{currentMembership.plan_name}</h2><p>{currentMembership.plan_duration} · {currentMembership.classes_per_week == null ? 'Clases ilimitadas' : `${currentMembership.classes_per_week} clases por semana`}</p><p className="member-plan-state">{currentMembership.cancel_at_period_end ? 'Cancelación programada al final del período.' : 'Tu plan se mantiene activo hasta su vencimiento.'}</p></div><div className="member-plan-expiry"><span>Vence el</span><strong>{currentMembership.expires_on ? new Date(`${currentMembership.expires_on}T12:00:00`).toLocaleDateString('es-CL') : 'Por definir'}</strong><button className={`button ${currentMembership.cancel_at_period_end ? 'button-secondary' : 'button-danger'}`} disabled={busy} onClick={() => cancelMembership(!currentMembership.cancel_at_period_end)}>{currentMembership.cancel_at_period_end ? 'Reactivar plan' : 'Cancelar al vencimiento'}</button></div></div>}
+      {pendingMembership && <div className="notice notice-success membership-state-notice" role="status"><span>{pendingMembership.payment_method === 'WEBPAY' && pendingMembership.payment_status === 'PAID' ? <>Pago de prueba de <strong>{pendingMembership.plan_name}</strong> aprobado; falta la aprobación del gimnasio.</> : <>Tu solicitud para <strong>{pendingMembership.plan_name}</strong> está en revisión.</>}</span>{pendingMembership.payment_method === 'WEBPAY' && pendingMembership.payment_status !== 'PAID' && <button className="button button-secondary" onClick={() => { setWebpayMembership(pendingMembership); setMembershipWebpayResult(null); setError(''); }}>Pagar con Webpay de prueba</button>}</div>}
+      {nextMembership?.status === 'SCHEDULED' && <div className="notice notice-success membership-state-notice" role="status">Tu renovación de <strong>{nextMembership.plan_name}</strong> comenzará el {new Date(`${nextMembership.starts_on}T12:00:00`).toLocaleDateString('es-CL')}.</div>}
+      {!plans.length ? <div className="surface-panel empty-state">Tu gimnasio aún no tiene planes publicados.</div> : <div className="store-plan-grid">{plans.map((plan) => {
+        const unavailable = !bankTransferAvailable && !webpaySimulationAvailable;
+        const disabled = Boolean(pendingMembership || nextMembership?.status === 'SCHEDULED' || unavailable);
+        const actionLabel = pendingMembership ? 'Solicitud en revisión' : nextMembership?.status === 'SCHEDULED' ? 'Renovación programada' : unavailable ? 'Pago no configurado' : currentMembership ? 'Renovar este plan' : 'Solicitar este plan';
+        return <article className="store-plan-card" key={plan.id}><span className="status-tag">{plan.duration}</span><h3>{plan.name}</h3>{plan.is_premium && <small className="plan-premium-tag">PLAN PREMIUM</small>}<p>{plan.description || 'Acceso a entrenamientos del gimnasio.'}</p><strong>{priceFormat.format(plan.price)}</strong><small>{plan.classes_per_week == null ? 'Clases ilimitadas por semana' : `${plan.classes_per_week} clases por semana`}</small><button className="button primary-btn" disabled={disabled} onClick={() => { setError(''); setSelectedPlan(plan); }}>{actionLabel}</button></article>;
+      })}</div>}
+      {!bankTransferAvailable && !webpaySimulationAvailable && plans.length > 0 && <p className="notice notice-error">El gimnasio no tiene transferencia configurada y Webpay real no está conectado. Contacta al administrador.</p>}
+    </section>}
+
+    {(tab === 'orders' || tab === 'proofs') && <div className="order-list">{visibleOrders.length ? visibleOrders.map((order) => <article className="order-card surface-panel" key={order.id}><header><div><p className="eyebrow">PEDIDO #{order.id} · {new Date(order.created_at).toLocaleDateString('es-CL')}</p><h2>{isAdmin ? order.buyer_name : 'Tu pedido'}</h2></div><span className={`order-status order-${order.status.toLowerCase()}`}>{order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED' ? 'Comprobante en revisión' : order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'REJECTED' ? 'Comprobante rechazado' : order.status === 'PENDING' && order.payment_method === 'RESERVE' ? 'Reservado para retiro' : orderStatus[order.status]}</span></header><div className="order-items">{order.items.map((item) => <div key={item.id}><span>{item.quantity} × {item.product_name}</span><span>{priceFormat.format(item.subtotal)}</span></div>)}</div><footer><div><small>{order.payment_method === 'WEBPAY' ? 'Webpay · simulación' : order.payment_method === 'BANK_TRANSFER' ? 'Transferencia bancaria' : order.payment_method === 'RESERVE' ? 'Reserva para retiro' : 'Método de pago anterior'}</small><strong>{priceFormat.format(order.total)}</strong></div>{isAdmin && order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED' && <div className="proof-review-actions"><button className="button button-secondary" onClick={() => downloadProof(order)}><Download size={15} /> Ver comprobante</button><button className="button button-secondary" disabled={busyProofOrder === order.id} onClick={() => reviewProof(order, 'REJECT')}>Rechazar</button><button className="button primary-btn" disabled={busyProofOrder === order.id} onClick={() => reviewProof(order, 'APPROVE')}><Check size={15} /> Aprobar pago</button></div>}{order.user === user?.id && order.payment_method === 'BANK_TRANSFER' && order.status === 'PENDING' && order.proof_status !== 'SUBMITTED' && <div className="proof-upload-row"><div className="proof-upload-input"><Upload size={15} /><input type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp" aria-label="Seleccionar comprobante de transferencia" onChange={(event) => setProofFiles((current) => ({ ...current, [order.id]: event.target.files?.[0] || null }))} /><span>{proofFiles[order.id]?.name || (order.proof_status === 'REJECTED' ? 'Adjunta otro comprobante' : 'Adjuntar comprobante')}</span></div><button className="button primary-btn" disabled={!proofFiles[order.id] || busyProofOrder === order.id} onClick={() => uploadProof(order)}>{busyProofOrder === order.id ? 'Enviando...' : 'Enviar comprobante'}</button></div>}{order.user === user?.id && order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'SUBMITTED' && <p className="proof-pending-note">Comprobante recibido. Tu solicitud está en revisión; recibirás una notificación al resolverse.</p>}{order.proof_status === 'REJECTED' && order.proof_review_note && <p className="notice notice-error proof-rejection-note">Motivo del rechazo: {order.proof_review_note}</p>}{isAdmin && order.payment_method === 'BANK_TRANSFER' && order.proof_status === 'APPROVED' && <span className="proof-approved-note">Comprobante aprobado</span>}{isAdmin && <select className="control order-status-select" value={order.status} onChange={(event) => updateOrder(order, event.target.value)}>{Object.entries(orderStatus).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>}{order.payment_method === 'WEBPAY' && order.status === 'PENDING' && <button className="button primary-btn" onClick={() => { setWebpayOrder(order); setWebpayResult(null); }}>Completar pago de prueba</button>}</footer></article>) : <div className="surface-panel empty-state">{tab === 'proofs' ? 'No hay comprobantes pendientes de revisión.' : 'Todavía no hay pedidos.'}</div>}</div>}
       <aside className="checkout-panel surface-panel"><p className="eyebrow">RESERVA Y PAGO</p><h2>Resumen del pedido</h2><label className="field-label"><span>Elige cómo continuar</span><select className="control" value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="RESERVE">Reservar para retirar y pagar en el gimnasio</option><option value="BANK_TRANSFER" disabled={!bankTransferInstructions.trim()}>Transferencia bancaria{bankTransferInstructions.trim() ? '' : ' (no configurada)'}</option><option value="MERCADO_PAGO" disabled={!onlinePaymentAvailable}>Mercado Pago: débito o crédito{onlinePaymentAvailable ? '' : ' (no configurado)'}</option><option value="WEBPAY" disabled={!webpayAvailable}>Webpay Plus{webpayAvailable ? '' : ' (no configurado)'}</option></select></label>{paymentMethod === 'BANK_TRANSFER' && <div className="bank-transfer-details"><strong>Datos para transferir</strong><p>{bankTransferInstructions}</p><small>El pedido queda reservado hasta que el gimnasio verifique la transferencia.</small></div>}{paymentMethod === 'RESERVE' && <p className="checkout-note payment-setup-note">Apartaremos el stock para que retires y pagues en el gimnasio.</p>}{paymentMethod === 'WEBPAY' && <p className="checkout-note">Serás redirigido a Webpay Plus para ingresar los datos de pago de forma segura.</p>}{!onlinePaymentAvailable && <p className="checkout-note">Mercado Pago requiere configuración del proveedor en el servidor.</p>}<div className="checkout-total"><span>Total</span><strong>{priceFormat.format(cartTotal)}</strong></div><button className="button primary-btn checkout-button" disabled={!cart.length || busy} onClick={checkout}>{busy ? 'Procesando...' : paymentMethod === 'MERCADO_PAGO' ? 'Pagar con Mercado Pago' : paymentMethod === 'WEBPAY' ? 'Pagar con Webpay' : paymentMethod === 'BANK_TRANSFER' ? 'Confirmar transferencia' : 'Reservar productos'}</button><p className="checkout-note">Pedidos con retiro en el gimnasio.</p></aside>
     </div>}
 
@@ -350,5 +569,6 @@ export function StorePage() {
     </div>}
     {productEditor && <ProductDialog product={productEditor.id ? productEditor : undefined} onClose={() => setProductEditor(null)} onSave={saveProduct} busy={busy} error={error} />}
     {transferEditorOpen && <TransferInstructionsDialog value={bankTransferInstructions} onClose={() => setTransferEditorOpen(false)} onSave={saveTransferInstructions} busy={busy} error={error} />}
+    {selectedPlan && <PlanPurchaseDialog plan={selectedPlan} onClose={() => setSelectedPlan(null)} onSubmit={requestPlan} busy={busy} error={error} bankTransferAvailable={bankTransferAvailable} bankTransferInstructions={bankTransferInstructions} webpayAvailable={webpaySimulationAvailable} />}
   </section>;
 }

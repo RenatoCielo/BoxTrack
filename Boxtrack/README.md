@@ -123,9 +123,9 @@ En desarrollo local, DB Browser puede abrir `backend/db.sqlite3`. Ejecuta `pytho
 
 ## Tienda del gimnasio
 
-El administrador agrega productos desde **Tienda**, incluyendo precio y stock. Los usuarios autenticados pueden armar un carrito y crear pedidos; el stock se reserva al confirmar, y se libera al cancelar o al vencer un checkout online.
+El administrador agrega productos desde **Tienda**, incluyendo precio y stock. Los usuarios autenticados pueden armar un carrito y crear pedidos; el stock se reserva al confirmar, y se libera al cancelar o al vencer una simulación Webpay.
 
-Transferencia y pago presencial quedan como pedidos pendientes para confirmación del gimnasio. Para habilitar cobro con Mercado Pago, copia `.env.example` a `.env` en la raíz del proyecto y configura `MERCADOPAGO_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET` y `MERCADOPAGO_NOTIFICATION_URL`. La URL de notificación debe ser pública y apuntar a `/api/store/payments/mercadopago/webhook/`; en desarrollo local puedes exponer el backend mediante un túnel HTTPS. Sin estas credenciales BOXTRACK desactiva el pago online y no simula cobros.
+Transferencia y pago presencial quedan como pedidos pendientes para confirmación del gimnasio. Webpay solo está disponible como simulación en modo DEBUG; no se realizan cobros reales.
 
 Webpay Plus usa el SDK oficial `transbank-sdk`. En `INTEGRATION` utiliza las credenciales de prueba incluidas por Transbank, por lo que no requiere una API key propia; el comprador ingresa su tarjeta directamente en el sitio de Webpay. Prueba aprobación con Visa `4051 8856 0044 6623`, CVV `123`, y rechazo con Mastercard `5186 0595 5959 0568`, CVV `123` (cualquier vencimiento). Para producción, establece `TRANSBANK_ENVIRONMENT=PRODUCTION`, `TRANSBANK_COMMERCE_CODE` y `TRANSBANK_API_KEY_SECRET` en `.env`; nunca publiques la llave secreta. El retorno del navegador confirma la transacción con Transbank antes de actualizar el pedido.
 
@@ -135,9 +135,11 @@ Los perfiles marcados como competidores aparecen en **Boxeadores competidores**,
 
 ## Directorio público y planes
 
-La portada pública del frontend muestra los gimnasios que un administrador haya publicado desde **Configuración**. Sus páginas `/gimnasios/<id>` muestran los datos de contacto del club y sus planes activos; no hay pagos en línea. El ADMIN gestiona los planes desde **Planes del gimnasio** y puede desactivarlos sin eliminarlos.
+La portada pública del frontend muestra los gimnasios que un administrador haya publicado desde **Configuración**. Sus páginas `/gimnasios/<id>` muestran los datos de contacto, horarios de entrenamiento y planes activos. Los visitantes pueden solicitar un plan con comprobante de transferencia, y el deportista puede pagar o renovar desde **Tienda > Planes**. Las transferencias requieren comprobante y aprobación manual; Webpay está disponible solo como simulación en modo DEBUG y no procesa cobros reales. La renovación aprobada mientras un plan sigue vigente queda programada para comenzar al día siguiente de su vencimiento. El deportista puede cancelar al fin del período pagado y conserva acceso hasta esa fecha. El ADMIN gestiona los planes desde **Planes del gimnasio** y puede desactivarlos sin eliminarlos.
 
 La API pública de solo lectura está en `GET /api/public/clubs/` y `GET /api/public/clubs/<id>/`. La administración autenticada usa `/api/clubs/plans/` y `/api/clubs/publication/`. Para crear las tablas y columnas, ejecuta `python manage.py migrate` desde `backend`.
+
+El dashboard del club presenta tendencias de asistencia y estados de membresía con filtros de período. El superusuario dispone además de filtros por gimnasio y estado de verificación, comparativas de actividad y distribución de clubes.
 
 Para ejecutar las pruebas desde `backend`, usa `python -m pytest`.
 

@@ -5,6 +5,7 @@ from datetime import date, timedelta
 
 from django.contrib.auth.password_validation import validate_password
 from django.contrib.auth.validators import UnicodeUsernameValidator
+from django.conf import settings
 from django.db import transaction
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
@@ -22,6 +23,25 @@ from apps.common.permissions import user_role
 from apps.notifications.models import Notification
 from apps.store.models import StoreSettings
 from apps.trainings.quotas import weekly_quota_stats
+
+
+def validate_membership_proof(proof):
+    allowed_extensions = {'.pdf', '.jpg', '.jpeg', '.png', '.webp'}
+    allowed_types = {'application/pdf', 'image/jpeg', 'image/png', 'image/webp'}
+    extension = Path(proof.name).suffix.lower()
+    header = proof.read(12)
+    proof.seek(0)
+    valid_signature = (
+        header.startswith(b'%PDF-')
+        or header.startswith(b'\xff\xd8\xff')
+        or header.startswith(b'\x89PNG\r\n\x1a\n')
+        or (header.startswith(b'RIFF') and header[8:12] == b'WEBP')
+    )
+    if extension not in allowed_extensions or proof.content_type not in allowed_types or not valid_signature:
+        raise serializers.ValidationError('Sube un comprobante válido en PDF, JPG, PNG o WEBP.')
+    if proof.size > 5 * 1024 * 1024:
+        raise serializers.ValidationError('El comprobante no puede superar los 5 MB.')
+    return proof
 
 
 class MembershipSignupSerializer(serializers.Serializer):
@@ -59,22 +79,7 @@ class MembershipSignupSerializer(serializers.Serializer):
         return value
 
     def validate_proof(self, proof):
-        allowed_extensions = {'.pdf', '.jpg', '.jpeg', '.png', '.webp'}
-        allowed_types = {'application/pdf', 'image/jpeg', 'image/png', 'image/webp'}
-        extension = Path(proof.name).suffix.lower()
-        header = proof.read(12)
-        proof.seek(0)
-        valid_signature = (
-            header.startswith(b'%PDF-')
-            or header.startswith(b'\xff\xd8\xff')
-            or header.startswith(b'\x89PNG\r\n\x1a\n')
-            or (header.startswith(b'RIFF') and header[8:12] == b'WEBP')
-        )
-        if extension not in allowed_extensions or proof.content_type not in allowed_types or not valid_signature:
-            raise serializers.ValidationError('Sube un comprobante válido en PDF, JPG, PNG o WEBP.')
-        if proof.size > 5 * 1024 * 1024:
-            raise serializers.ValidationError('El comprobante no puede superar los 5 MB.')
-        return proof
+        return validate_membership_proof(proof)
 
     def validate_phone(self, value):
         normalized = re.sub(r'[\s().-]', '', value)
@@ -135,11 +140,46 @@ class MembershipSignupSerializer(serializers.Serializer):
                 club=plan.club,
                 user=admin,
                 title='Nueva solicitud de plan',
-                message=f'{user.get_full_name() or user.username} envió un comprobante para {plan.name}.',
+                message=(
+                    f'{user.get_full_name() or user.username} solicitó {plan.name} con transferencia.'
+                    if membership.payment_method == 'BANK_TRANSFER'
+                    else f'{user.get_full_name() or user.username} inició el pago de prueba Webpay para {plan.name}.'
+                ),
                 notification_type='ALERT',
                 action_url='/memberships',
             )
         return membership
+
+
+def synchronize_membership_statuses(user):
+    today = timezone.localdate()
+    with transaction.atomic():
+        PlanMembership.objects.filter(
+            user=user,
+            status='ACTIVE',
+            expires_on__lt=today,
+        ).update(status='EXPIRED', updated_at=timezone.now())
+        PlanMembership.objects.filter(
+            user=user,
+            status='SCHEDULED',
+            expires_on__lt=today,
+        ).update(status='EXPIRED', updated_at=timezone.now())
+        has_active = PlanMembership.objects.filter(
+            user=user,
+            status='ACTIVE',
+            starts_on__lte=today,
+            expires_on__gte=today,
+        ).exists()
+        if not has_active:
+            upcoming = PlanMembership.objects.select_for_update().filter(
+                user=user,
+                status='SCHEDULED',
+                starts_on__lte=today,
+                expires_on__gte=today,
+            ).order_by('starts_on', 'created_at').first()
+            if upcoming:
+                upcoming.status = 'ACTIVE'
+                upcoming.save(update_fields=['status', 'updated_at'])
 
 
 class MembershipSignupView(generics.CreateAPIView):
@@ -179,6 +219,7 @@ class MembershipSerializer(serializers.ModelSerializer):
     athlete_name = serializers.CharField(source='athlete.display_name', read_only=True)
     user_email = serializers.EmailField(source='user.email', read_only=True)
     has_payment_proof = serializers.SerializerMethodField()
+    suggested_start_on = serializers.SerializerMethodField()
 
     class Meta:
         model = PlanMembership
@@ -186,10 +227,144 @@ class MembershipSerializer(serializers.ModelSerializer):
             'id', 'plan', 'plan_name', 'plan_duration', 'classes_per_week', 'is_premium',
             'athlete_name', 'user_email', 'price_at_signup', 'starts_on', 'expires_on',
             'status', 'review_note', 'created_at', 'has_payment_proof',
+            'payment_method', 'payment_status', 'payment_reference',
+            'cancel_at_period_end', 'suggested_start_on',
         ]
 
     def get_has_payment_proof(self, membership):
         return bool(membership.payment_proof)
+
+    def get_suggested_start_on(self, membership):
+        today = timezone.localdate()
+        active = PlanMembership.objects.filter(
+            user=membership.user,
+            status='ACTIVE',
+            expires_on__gte=today,
+        ).exclude(pk=membership.pk).order_by('-expires_on').first()
+        if active:
+            return (active.expires_on + timedelta(days=1)).isoformat()
+        return today.isoformat()
+
+
+class AthleteMembershipRequestSerializer(serializers.Serializer):
+    plan = serializers.IntegerField()
+    payment_method = serializers.ChoiceField(choices=('BANK_TRANSFER', 'WEBPAY'), default='BANK_TRANSFER')
+    proof = serializers.FileField(write_only=True, required=False)
+
+    def validate_plan(self, value):
+        user = self.context['request'].user
+        return get_object_or_404(Plan, pk=value, club_id=user.club_id, is_active=True)
+
+    def validate_proof(self, proof):
+        return validate_membership_proof(proof)
+
+    def validate(self, attrs):
+        user = self.context['request'].user
+        if user_role(user) != 'ATHLETE' or not user.club_id:
+            raise serializers.ValidationError({'detail': 'Solo un deportista asociado a un gimnasio puede solicitar un plan.'})
+        athlete = Athlete.objects.filter(user=user, club_id=user.club_id, status='ACTIVE').first()
+        if not athlete:
+            raise serializers.ValidationError({'detail': 'No encontramos una ficha de deportista activa para esta cuenta.'})
+        payment_method = attrs['payment_method']
+        if payment_method == 'BANK_TRANSFER':
+            if not attrs.get('proof'):
+                raise serializers.ValidationError({'proof': 'Adjunta el comprobante de transferencia.'})
+            instructions = StoreSettings.objects.filter(club_id=user.club_id).values_list(
+                'bank_transfer_instructions', flat=True
+            ).first()
+            if not instructions or not instructions.strip():
+                raise serializers.ValidationError({'detail': 'El gimnasio aún no ha configurado las instrucciones para transferencias.'})
+        elif not settings.DEBUG:
+            raise serializers.ValidationError({'payment_method': 'Webpay está disponible solo como simulación en modo DEBUG.'})
+        attrs['athlete'] = athlete
+        return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        user = User.objects.select_for_update().get(pk=self.context['request'].user.pk)
+        today = timezone.localdate()
+        synchronize_membership_statuses(user)
+        PlanMembership.objects.filter(
+            user=user,
+            status='ACTIVE',
+            expires_on__lt=today,
+        ).update(status='EXPIRED', updated_at=timezone.now())
+        if PlanMembership.objects.filter(user=user, status__in=('PENDING', 'SCHEDULED')).exists():
+            raise serializers.ValidationError({'detail': 'Ya tienes una solicitud pendiente o una renovación programada.'})
+        plan = validated_data['plan']
+        membership = PlanMembership.objects.create(
+            club=plan.club,
+            plan=plan,
+            user=user,
+            athlete=validated_data['athlete'],
+            price_at_signup=plan.price,
+            payment_method=validated_data['payment_method'],
+            payment_proof=validated_data.get('proof'),
+        )
+        for admin in User.objects.filter(club=plan.club, role__name='ADMIN', is_active=True):
+            Notification.objects.create(
+                club=plan.club,
+                user=admin,
+                title='Nueva solicitud de plan',
+                message=(
+                    f'{user.get_full_name() or user.username} envió un comprobante de transferencia para {plan.name}.'
+                    if membership.payment_method == 'BANK_TRANSFER'
+                    else f'{user.get_full_name() or user.username} solicitó un pago de prueba Webpay para {plan.name}.'
+                ),
+                notification_type='ALERT',
+                action_url='/memberships',
+            )
+        return membership
+
+
+class AthleteMembershipRequestView(generics.CreateAPIView):
+    serializer_class = AthleteMembershipRequestSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        membership = serializer.save()
+        return Response({
+            'detail': (
+                'Solicitud enviada. El gimnasio revisará el comprobante y aprobará tu plan.'
+                if membership.payment_method == 'BANK_TRANSFER'
+                else 'Solicitud de pago de prueba creada. Completa la simulación Webpay y espera la aprobación del gimnasio.'
+            ),
+            'id': membership.pk,
+            'status': membership.status,
+            'plan_name': membership.plan.name,
+            'price_at_signup': membership.price_at_signup,
+        }, status=status.HTTP_201_CREATED)
+
+
+class AthleteMembershipView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        if user_role(request.user) != 'ATHLETE':
+            raise PermissionDenied('Esta información está disponible para deportistas.')
+        synchronize_membership_statuses(request.user)
+        queryset = PlanMembership.objects.filter(user=request.user).select_related(
+            'plan', 'athlete', 'user', 'club'
+        )
+        current = queryset.filter(
+            status='ACTIVE',
+            starts_on__lte=timezone.localdate(),
+            expires_on__gte=timezone.localdate(),
+        ).first()
+        next_membership = queryset.filter(status__in=('PENDING', 'SCHEDULED')).first()
+        membership = current or next_membership or queryset.first()
+        if not membership:
+            return Response(None)
+        data = MembershipSerializer(membership).data
+        data['next_membership'] = (
+            MembershipSerializer(next_membership).data
+            if next_membership and next_membership.pk != membership.pk
+            else None
+        )
+        return Response(data)
 
 
 class ClubMembershipListView(generics.ListAPIView):
@@ -211,6 +386,7 @@ class CurrentMembershipView(APIView):
     def get(self, request):
         if user_role(request.user) != 'ATHLETE':
             raise PermissionDenied('Esta información está disponible para deportistas.')
+        synchronize_membership_statuses(request.user)
         today = timezone.localdate()
         membership = PlanMembership.objects.filter(
             user=request.user,
@@ -263,14 +439,31 @@ class MembershipReviewView(APIView):
                     raise ValidationError({'club': 'El gimnasio debe estar aprobado y activo para habilitar nuevos deportistas.'})
                 date_serializer = MembershipApprovalDatesSerializer(data=request.data)
                 date_serializer.is_valid(raise_exception=True)
-                membership.starts_on = date_serializer.validated_data['starts_on']
+                starts_on = date_serializer.validated_data['starts_on']
                 membership.expires_on = date_serializer.validated_data['expires_on']
-                membership.status = 'ACTIVE'
+                if membership.payment_method == 'WEBPAY' and membership.payment_status != 'PAID':
+                    raise ValidationError({'payment_status': 'Aprueba el pago Webpay de prueba antes de activar el plan.'})
+                current = PlanMembership.objects.select_for_update().filter(
+                    user=membership.user,
+                    status='ACTIVE',
+                    expires_on__gte=timezone.localdate(),
+                ).exclude(pk=membership.pk).order_by('-expires_on').first()
+                if current and starts_on <= current.expires_on:
+                    raise ValidationError({
+                        'starts_on': f'La renovación debe comenzar después del vencimiento actual ({current.expires_on.isoformat()}).'
+                    })
+                membership.starts_on = starts_on
+                membership.status = 'SCHEDULED' if starts_on > timezone.localdate() else 'ACTIVE'
+                if membership.payment_method == 'BANK_TRANSFER':
+                    membership.payment_status = 'PAID'
                 membership.user.is_active = True
                 membership.user.save(update_fields=['is_active', 'updated_at'])
                 membership.athlete.status = 'ACTIVE'
-                membership.athlete.admission_date = membership.starts_on
-                membership.athlete.save(update_fields=['status', 'admission_date', 'updated_at'])
+                athlete_fields = ['status', 'updated_at']
+                if current is None:
+                    membership.athlete.admission_date = membership.starts_on
+                    athlete_fields.append('admission_date')
+                membership.athlete.save(update_fields=athlete_fields)
             else:
                 membership.status = 'REJECTED'
             membership.reviewed_by = request.user
@@ -282,12 +475,91 @@ class MembershipReviewView(APIView):
                 user=membership.user,
                 title='Solicitud de plan revisada',
                 message=(
-                    'Tu ingreso fue aprobado. Ya puedes iniciar sesión y reservar clases.'
+                    (
+                        f'Tu renovación fue aprobada y comenzará el {membership.starts_on.isoformat()}.'
+                        if membership.status == 'SCHEDULED'
+                        else 'Tu ingreso fue aprobado. Ya puedes iniciar sesión y reservar clases.'
+                    )
                     if decision == 'APPROVE'
                     else f'Tu solicitud fue rechazada. Motivo: {note}'
                 ),
                 notification_type='ALERT',
                 action_url='/trainings',
+            )
+        return Response(MembershipSerializer(membership).data)
+
+
+class MembershipCancelView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        if user_role(request.user) != 'ATHLETE':
+            raise PermissionDenied('Solo los deportistas pueden actualizar la cancelación de su plan.')
+        cancel = request.data.get('cancel')
+        if not isinstance(cancel, bool):
+            raise ValidationError({'cancel': 'Indica si deseas cancelar al fin del período.'})
+        today = timezone.localdate()
+        with transaction.atomic():
+            membership = PlanMembership.objects.select_for_update().filter(
+                user=request.user,
+                status='ACTIVE',
+                starts_on__lte=today,
+                expires_on__gte=today,
+            ).select_related('plan', 'athlete', 'user', 'club').first()
+            if not membership:
+                raise ValidationError({'membership': 'No tienes un plan vigente para cancelar.'})
+            membership.cancel_at_period_end = cancel
+            membership.save(update_fields=['cancel_at_period_end', 'updated_at'])
+            Notification.objects.create(
+                club=membership.club,
+                user=request.user,
+                title='Cancelación de plan actualizada',
+                message=(
+                    f'El plan {membership.plan.name} se mantendrá vigente hasta el {membership.expires_on}.'
+                    if cancel
+                    else f'Se revirtió la cancelación del plan {membership.plan.name}.'
+                ),
+                notification_type='ALERT',
+                action_url='/store',
+            )
+        return Response(MembershipSerializer(membership).data)
+
+
+class MembershipWebpaySimulationView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        if not settings.DEBUG:
+            raise ValidationError({'payment_method': 'La simulación Webpay solo está disponible en modo DEBUG.'})
+        if user_role(request.user) != 'ATHLETE':
+            raise PermissionDenied('Solo el deportista titular puede realizar este pago.')
+        if set(request.data) != {'decision'} or request.data.get('decision') not in ('APPROVE', 'REJECT'):
+            raise ValidationError({'decision': 'Selecciona aprobar o rechazar el pago de prueba.'})
+        with transaction.atomic():
+            membership = get_object_or_404(
+                PlanMembership.objects.select_for_update().select_related('club', 'plan'),
+                pk=pk,
+                user=request.user,
+                status='PENDING',
+                payment_method='WEBPAY',
+            )
+            if membership.payment_status == 'PAID':
+                raise ValidationError({'payment_status': 'Este plan ya tiene el pago aprobado.'})
+            approved = request.data['decision'] == 'APPROVE'
+            membership.payment_status = 'PAID' if approved else 'REJECTED'
+            membership.payment_reference = f'WEBPAY-SIM-MEM-{membership.pk}' if approved else ''
+            membership.save(update_fields=['payment_status', 'payment_reference', 'updated_at'])
+            Notification.objects.create(
+                club=membership.club,
+                user=request.user,
+                title='Pago de plan Webpay de prueba',
+                message=(
+                    f'El pago de prueba para {membership.plan.name} fue aprobado; el gimnasio debe confirmar la membresía.'
+                    if approved
+                    else f'El pago de prueba para {membership.plan.name} fue rechazado. Puedes intentarlo nuevamente.'
+                ),
+                notification_type='ALERT',
+                action_url='/store',
             )
         return Response(MembershipSerializer(membership).data)
 

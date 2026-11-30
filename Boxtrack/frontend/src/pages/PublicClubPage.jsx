@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, ExternalLink, Mail, MapPin, Phone, Upload, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CalendarDays, ChevronLeft, ChevronRight, Clock3, ExternalLink, Mail, MapPin, Phone, Upload, Users, X } from 'lucide-react';
 import { api, getErrorMessage } from '../services/api';
 import { brandColorOnLightSurface, brandSurfaceWithReadableText } from '../utils/brandColors';
 
@@ -9,6 +9,23 @@ const formatCLP = (amount) => new Intl.NumberFormat('es-CL', {
   currency: 'CLP',
   maximumFractionDigits: 0
 }).format(Number(amount));
+
+const localDateString = (date) => {
+  const local = new Date(date);
+  local.setMinutes(local.getMinutes() - local.getTimezoneOffset());
+  return local.toISOString().slice(0, 10);
+};
+const today = () => localDateString(new Date());
+
+function agendaRange(view, anchor) {
+  const start = new Date(`${anchor}T12:00:00`);
+  if (view === 'WEEK') start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+  else start.setDate(1);
+  const end = new Date(start);
+  if (view === 'WEEK') end.setDate(end.getDate() + 6);
+  else end.setMonth(end.getMonth() + 1, 0);
+  return { start: localDateString(start), end: localDateString(end) };
+}
 
 export function PublicClubPage() {
   const { id } = useParams();
@@ -22,6 +39,11 @@ export function PublicClubPage() {
   const [signupError, setSignupError] = useState('');
   const [signupNotice, setSignupNotice] = useState('');
   const [signupBusy, setSignupBusy] = useState(false);
+  const [agendaView, setAgendaView] = useState('WEEK');
+  const [agendaAnchor, setAgendaAnchor] = useState(today);
+  const [agendaClasses, setAgendaClasses] = useState([]);
+  const [agendaLoading, setAgendaLoading] = useState(true);
+  const [agendaError, setAgendaError] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -40,6 +62,24 @@ export function PublicClubPage() {
 
     return () => { active = false; };
   }, [id]);
+
+  useEffect(() => {
+    let active = true;
+    const range = agendaRange(agendaView, agendaAnchor);
+    setAgendaLoading(true);
+    setAgendaError('');
+    api.get(`/public/clubs/${id}/schedule/`, { params: range })
+      .then(({ data }) => {
+        if (active) setAgendaClasses(data);
+      })
+      .catch((requestError) => {
+        if (active) setAgendaError(getErrorMessage(requestError));
+      })
+      .finally(() => {
+        if (active) setAgendaLoading(false);
+      });
+    return () => { active = false; };
+  }, [id, agendaView, agendaAnchor]);
 
   if (loading) {
     return <main className="public-site"><div className="public-state">Cargando gimnasio...</div></main>;
@@ -88,6 +128,25 @@ export function PublicClubPage() {
       setSignupBusy(false);
     }
   };
+  const currentAgendaRange = agendaRange(agendaView, agendaAnchor);
+  const agendaDates = (() => {
+    const start = new Date(`${currentAgendaRange.start}T12:00:00`);
+    const end = new Date(`${currentAgendaRange.end}T12:00:00`);
+    return Array.from({ length: Math.round((end - start) / 86400000) + 1 }, (_, index) => {
+      const date = new Date(start);
+      date.setDate(start.getDate() + index);
+      return localDateString(date);
+    });
+  })();
+  const agendaLabel = agendaView === 'WEEK'
+    ? `${new Date(`${currentAgendaRange.start}T12:00:00`).toLocaleDateString('es-CL', { day: 'numeric', month: 'long' })} – ${new Date(`${currentAgendaRange.end}T12:00:00`).toLocaleDateString('es-CL', { day: 'numeric', month: 'long', year: 'numeric' })}`
+    : new Date(`${currentAgendaRange.start}T12:00:00`).toLocaleDateString('es-CL', { month: 'long', year: 'numeric' });
+  const changeAgenda = (direction) => {
+    const date = new Date(`${agendaAnchor}T12:00:00`);
+    if (agendaView === 'WEEK') date.setDate(date.getDate() + direction * 7);
+    else date.setMonth(date.getMonth() + direction, 1);
+    setAgendaAnchor(localDateString(date));
+  };
 
   return (
     <main className="public-site public-detail-page" style={clubBrand}>
@@ -120,6 +179,33 @@ export function PublicClubPage() {
             </section>
           )}
         </div>
+      </section>
+
+      <section className="public-agenda-section">
+        <header className="public-section-heading">
+          <div><p className="eyebrow"><CalendarDays size={14} /> AGENDA ABIERTA</p><h2>Horarios de entrenamiento</h2></div>
+          <p>Consulta las clases disponibles de este gimnasio antes de elegir tu plan.</p>
+        </header>
+        <div className="public-agenda-toolbar">
+          <div className="public-agenda-view-toggle" role="group" aria-label="Período de agenda">
+            <button type="button" className={agendaView === 'WEEK' ? 'active' : ''} onClick={() => setAgendaView('WEEK')}>Semana</button>
+            <button type="button" className={agendaView === 'MONTH' ? 'active' : ''} onClick={() => setAgendaView('MONTH')}>Mes</button>
+          </div>
+          <div className="public-agenda-navigation"><button type="button" className="icon-button" onClick={() => changeAgenda(-1)} aria-label="Período anterior"><ChevronLeft size={18} /></button><strong>{agendaLabel}</strong><button type="button" className="icon-button" onClick={() => changeAgenda(1)} aria-label="Período siguiente"><ChevronRight size={18} /></button><button type="button" className="button button-secondary" onClick={() => setAgendaAnchor(today())}>Hoy</button></div>
+        </div>
+        {agendaError && <div className="notice notice-error" role="alert">{agendaError}</div>}
+        {agendaLoading ? <div className="public-state">Cargando agenda...</div> : <div className={`public-agenda-grid ${agendaView === 'MONTH' ? 'is-month' : ''}`}>
+          {agendaView === 'MONTH' && Array.from({ length: (new Date(`${currentAgendaRange.start}T12:00:00`).getDay() + 6) % 7 }, (_, index) => <span className="public-agenda-cell public-agenda-spacer" key={`spacer-${index}`} />)}
+          {agendaDates.map((dateValue) => {
+            const date = new Date(`${dateValue}T12:00:00`);
+            const dayClasses = agendaClasses.filter((item) => item.scheduled_date === dateValue);
+            return <article className={`public-agenda-cell${dayClasses.length ? ' has-classes' : ''}`} key={dateValue}>
+              <header><span>{date.toLocaleDateString('es-CL', { weekday: 'short' })}</span><strong>{date.getDate()}</strong></header>
+              <div>{dayClasses.map((training) => <div className="public-agenda-class" key={training.id}><strong>{training.title}</strong><span><Clock3 size={13} />{training.start_time.slice(0, 5)} · {training.duration_minutes} min</span><small>{training.activity_label} · <Users size={12} /> {Math.max(0, training.capacity - training.reserved_count)} cupos</small></div>)}</div>
+            </article>;
+          })}
+        </div>}
+        {!agendaLoading && !agendaError && !agendaClasses.length && <div className="public-state">No hay clases programadas en este período.</div>}
       </section>
 
       <section className="public-plan-section">

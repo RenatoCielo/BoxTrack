@@ -180,6 +180,23 @@ class TrainingTests(APITestCase):
 
         self.assertEqual(invalid_days_response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(invalid_range_response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_superuser_can_filter_the_agenda_by_gym(self):
+        superuser = User.objects.create_superuser(
+            username='global-agenda-admin',
+            email='global-agenda@example.test',
+            password='Password123!',
+        )
+        self.create_training(club=self.club)
+        self.create_training(club=self.other_club)
+        self.client.force_authenticate(user=superuser)
+
+        response = self.client.get(reverse('training-list-create'), {'club_id': self.other_club.pk})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        rows = response.data.get('results', response.data)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['club'], self.other_club.pk)
         self.assertEqual(WeeklyTrainingSchedule.objects.count(), 0)
 
     def test_admin_can_create_groups_and_trainings_while_club_is_pending(self):
@@ -293,9 +310,11 @@ class TrainingTests(APITestCase):
 
     def test_athlete_calendar_rejects_a_week_that_does_not_start_on_monday(self):
         self.client.force_authenticate(user=self.athlete_user)
+        today = timezone.localdate()
+        days_until_tuesday = (1 - today.weekday()) % 7 or 7
 
         response = self.client.get(
-            f"{reverse('training-list-create')}?week_start={timezone.localdate().isoformat()}"
+            f"{reverse('training-list-create')}?week_start={(today + timedelta(days=days_until_tuesday)).isoformat()}"
         )
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
