@@ -109,8 +109,18 @@ class PlanMembership(SpanishSchemaModel):
     STATUS_CHOICES = [
         ('PENDING', 'Pendiente de aprobación'),
         ('ACTIVE', 'Activo'),
+        ('SCHEDULED', 'Programado'),
         ('REJECTED', 'Rechazado'),
         ('EXPIRED', 'Vencido'),
+    ]
+    PAYMENT_METHOD_CHOICES = [
+        ('BANK_TRANSFER', 'Transferencia bancaria'),
+        ('WEBPAY', 'Webpay (simulación)'),
+    ]
+    PAYMENT_STATUS_CHOICES = [
+        ('PENDING', 'Pendiente'),
+        ('PAID', 'Pagado'),
+        ('REJECTED', 'Rechazado'),
     ]
 
     club = models.ForeignKey(Club, on_delete=models.CASCADE, related_name='memberships')
@@ -118,13 +128,19 @@ class PlanMembership(SpanishSchemaModel):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='club_memberships')
     athlete = models.ForeignKey('athletes.Athlete', on_delete=models.CASCADE, related_name='plan_memberships')
     price_at_signup = models.DecimalField(max_digits=12, decimal_places=0)
+    payment_method = models.CharField(max_length=20, choices=PAYMENT_METHOD_CHOICES, default='BANK_TRANSFER')
+    payment_status = models.CharField(max_length=16, choices=PAYMENT_STATUS_CHOICES, default='PENDING')
+    payment_reference = models.CharField(max_length=120, blank=True, default='')
     payment_proof = models.FileField(
         storage=private_membership_proof_storage,
         upload_to=membership_proof_upload_path,
+        blank=True,
+        null=True,
     )
     starts_on = models.DateField(null=True, blank=True)
     expires_on = models.DateField(null=True, blank=True)
     status = models.CharField(max_length=16, choices=STATUS_CHOICES, default='PENDING')
+    cancel_at_period_end = models.BooleanField(default=False)
     reviewed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

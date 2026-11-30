@@ -20,6 +20,46 @@ const currentMonday = () => {
   date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
   return date.toISOString().slice(0, 10);
 };
+const currentMonth = () => today().slice(0, 7);
+const mondayForDate = (dateValue) => {
+  const date = new Date(`${dateValue}T12:00:00`);
+  date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
+  return date.toISOString().slice(0, 10);
+};
+const monthWeekStarts = (monthValue) => {
+  const [year, month] = monthValue.split('-').map(Number);
+  const first = new Date(year, month - 1, 1, 12);
+  const last = new Date(year, month, 0, 12);
+  const weekStarts = [];
+  for (let date = mondayForDate(first.toISOString().slice(0, 10)); date <= last.toISOString().slice(0, 10);) {
+    weekStarts.push(date);
+    const next = new Date(`${date}T12:00:00`);
+    next.setDate(next.getDate() + 7);
+    date = next.toISOString().slice(0, 10);
+  }
+  return weekStarts;
+};
+const monthDates = (monthValue) => {
+  const [year, month] = monthValue.split('-').map(Number);
+  const lastDay = new Date(year, month, 0).getDate();
+  return Array.from({ length: lastDay }, (_, index) => {
+    const date = new Date(year, month - 1, index + 1, 12);
+    return date.toISOString().slice(0, 10);
+  });
+};
+
+function estimateGenderFromName(name) {
+  const firstName = String(name || '').trim().split(/\s+/)[0]
+    ?.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  if (!firstName) return '';
+  const feminineNames = new Set(['ana', 'andrea', 'camila', 'carla', 'daniela', 'fernanda', 'francisca', 'isabel', 'josefa', 'laura', 'lucia', 'maria', 'martina', 'paula', 'sofia', 'valentina']);
+  const masculineNames = new Set(['alejandro', 'benjamin', 'cristobal', 'diego', 'felipe', 'francisco', 'ignacio', 'javier', 'juan', 'lucas', 'manuel', 'mateo', 'matias', 'miguel', 'nicolas', 'pablo', 'pedro', 'rodrigo', 'sebastian', 'tomas']);
+  if (feminineNames.has(firstName)) return 'Probablemente mujer';
+  if (masculineNames.has(firstName)) return 'Probablemente hombre';
+  if (firstName.endsWith('a')) return 'Probablemente mujer';
+  if (firstName.endsWith('o')) return 'Probablemente hombre';
+  return '';
+}
 
 function nextWeekdayDate(weekday) {
   const date = new Date(`${today()}T12:00:00`);
@@ -83,12 +123,18 @@ function TrainingForm({ initial, groups, trainers, isTrainer, weekly, onClose, o
 export function TrainingPage() {
   const { user } = useAuth();
   const isStaff = ['ADMIN', 'TRAINER'].includes(user?.role);
-  const [staffView, setStaffView] = useState(() => localStorage.getItem('boxtrack.staffTrainingView') || 'WEEK');
+  const [staffView, setStaffView] = useState(() => {
+    const savedView = localStorage.getItem('boxtrack.staffTrainingView');
+    return ['DAY', 'WEEK', 'MONTH'].includes(savedView) ? savedView : 'WEEK';
+  });
+  const [calendarView, setCalendarView] = useState('WEEK');
+  const [calendarMonth, setCalendarMonth] = useState(currentMonth);
   const [staffDate, setStaffDate] = useState(today);
   const [agendaQuery, setAgendaQuery] = useState('');
   const [activityFilter, setActivityFilter] = useState('ALL');
   const [weekStart, setWeekStart] = useState(currentMonday);
   const [membership, setMembership] = useState(null);
+  const [membershipQuotas, setMembershipQuotas] = useState({});
   const [trainings, setTrainings] = useState([]);
   const [groups, setGroups] = useState([]);
   const [trainers, setTrainers] = useState([]);
@@ -111,22 +157,33 @@ export function TrainingPage() {
     if (!silent) setLoading(true);
     setError('');
     try {
-      const [trainingRows, groupRows, athleteRows, attendanceRows, scheduleRows, trainerRows] = await Promise.all([
-        readCollection(isStaff ? '/trainings/' : `/trainings/?week_start=${weekStart}`),
+      const requestedWeeks = isStaff
+        ? []
+        : calendarView === 'MONTH' ? monthWeekStarts(calendarMonth) : [weekStart];
+      const quotaWeeks = isStaff ? [] : [...new Set([...requestedWeeks, currentMonday()])];
+      const [trainingRowsByWeek, groupRows, athleteRows, attendanceRows, scheduleRows, trainerRows, membershipsByWeek] = await Promise.all([
+        isStaff
+          ? readCollection('/trainings/').then((rows) => [rows])
+          : Promise.all(requestedWeeks.map((start) => readCollection(`/trainings/?week_start=${start}`))),
         isStaff ? readCollection('/groups/') : Promise.resolve([]),
         isStaff ? readCollection('/athletes/') : Promise.resolve([]),
         isStaff ? readCollection('/attendance/') : Promise.resolve([]),
         isStaff ? readCollection('/trainings/weekly-schedules/') : Promise.resolve([]),
-        user?.role === 'ADMIN' ? readCollection('/trainers/') : Promise.resolve([])
+        user?.role === 'ADMIN' ? readCollection('/trainers/') : Promise.resolve([]),
+        isStaff ? Promise.resolve([]) : Promise.all(quotaWeeks.map((start) => api.get(`/clubs/memberships/current/?week_start=${start}`)))
       ]);
-      const membershipResponse = !isStaff ? await api.get(`/clubs/memberships/current/?week_start=${weekStart}`) : null;
-      setTrainings(trainingRows.sort((first, second) => `${first.scheduled_date} ${first.start_time}`.localeCompare(`${second.scheduled_date} ${second.start_time}`)));
+      const trainingRows = trainingRowsByWeek.flat();
+      const uniqueTrainings = [...new Map(trainingRows.map((training) => [training.id, training])).values()];
+      setTrainings(uniqueTrainings.sort((first, second) => `${first.scheduled_date} ${first.start_time}`.localeCompare(`${second.scheduled_date} ${second.start_time}`)));
       setGroups(groupRows.filter((group) => group.is_active));
       setWeeklySchedules(scheduleRows);
       setTrainers(trainerRows);
       setAthletes(athleteRows.filter((athlete) => athlete.status === 'ACTIVE'));
       setAttendance(attendanceRows);
-      setMembership(membershipResponse?.data || null);
+      const quotaMap = Object.fromEntries(quotaWeeks.map((start, index) => [start, membershipsByWeek[index].data]));
+      setMembershipQuotas(quotaMap);
+      const currentWeekMembership = quotaMap[currentMonday()] || quotaMap[requestedWeeks[0]];
+      setMembership(currentWeekMembership || null);
     } catch (requestError) {
       setError(getErrorMessage(requestError));
     } finally {
@@ -145,7 +202,7 @@ export function TrainingPage() {
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [weekStart]);
+  }, [weekStart, calendarView, calendarMonth]);
   useEffect(() => {
     localStorage.setItem('boxtrack.staffTrainingView', staffView);
   }, [staffView]);
@@ -290,10 +347,14 @@ export function TrainingPage() {
   const agendaWeekEndDate = new Date(agendaMonday);
   agendaWeekEndDate.setDate(agendaWeekEndDate.getDate() + 7);
   const agendaWeekEnd = agendaWeekEndDate.toISOString().slice(0, 10);
+  const agendaMonthStart = `${staffDate.slice(0, 7)}-01`;
+  const agendaMonthEnd = new Date(`${staffDate.slice(0, 7)}-01T12:00:00`);
+  agendaMonthEnd.setMonth(agendaMonthEnd.getMonth() + 1, 0);
+  const agendaMonthLastDay = agendaMonthEnd.toISOString().slice(0, 10);
   const filteredPlanned = planned.filter((training) => {
     if (staffView === 'DAY' && training.scheduled_date !== staffDate) return false;
     if (staffView === 'WEEK' && (training.scheduled_date < agendaWeekStart || training.scheduled_date >= agendaWeekEnd)) return false;
-    if (staffView === 'UPCOMING' && training.scheduled_date < staffDate) return false;
+    if (staffView === 'MONTH' && (training.scheduled_date < agendaMonthStart || training.scheduled_date > agendaMonthLastDay)) return false;
     if (activityFilter !== 'ALL' && training.activity_type !== activityFilter) return false;
     return `${training.title} ${training.description || ''}`.toLowerCase().includes(agendaQuery.toLowerCase());
   });
@@ -302,6 +363,24 @@ export function TrainingPage() {
     date.setDate(date.getDate() + index);
     return date.toISOString().slice(0, 10);
   });
+  const memberDates = calendarView === 'MONTH' ? monthDates(calendarMonth) : weekDates;
+  const memberCalendarHeading = calendarView === 'MONTH'
+    ? new Date(`${calendarMonth}-01T12:00:00`).toLocaleDateString('es-CL', { month: 'long', year: 'numeric' })
+    : `${new Date(`${weekDates[0]}T12:00:00`).toLocaleDateString('es-CL', { day: 'numeric', month: 'long' })} – ${new Date(`${weekDates[6]}T12:00:00`).toLocaleDateString('es-CL', { day: 'numeric', month: 'long', year: 'numeric' })}`;
+  const changeMemberPeriod = (direction) => {
+    if (calendarView === 'MONTH') {
+      const date = new Date(`${calendarMonth}-01T12:00:00`);
+      date.setMonth(date.getMonth() + direction);
+      setCalendarMonth(date.toISOString().slice(0, 7));
+      return;
+    }
+    const date = new Date(`${weekStart}T12:00:00`);
+    date.setDate(date.getDate() + direction * 7);
+    setWeekStart(date.toISOString().slice(0, 10));
+  };
+  const memberMonthOffset = calendarView === 'MONTH'
+    ? (new Date(`${calendarMonth}-01T12:00:00`).getDay() + 6) % 7
+    : 0;
   const athleteCalendar = membership ? <>
     <section className="member-plan-summary">
       <div><p className="eyebrow">TU PLAN ACTIVO</p><h2>{membership.plan_name}</h2><p>{membership.plan_duration} · {membership.classes_per_week == null ? 'Clases ilimitadas por semana' : `${membership.classes_per_week} clases por semana`}</p><small className="member-plan-usage">{membership.classes_used_this_week || 0} clases asistidas esta semana</small></div>
@@ -310,10 +389,15 @@ export function TrainingPage() {
     </section>
     <section className="surface-panel member-calendar-panel">
       <header className="member-calendar-heading">
-        <div><p className="eyebrow">RESERVA DE CLASES</p><h2>Tu semana</h2><p>{new Date(`${weekDates[0]}T12:00:00`).toLocaleDateString('es-CL', { day: 'numeric', month: 'long' })} – {new Date(`${weekDates[6]}T12:00:00`).toLocaleDateString('es-CL', { day: 'numeric', month: 'long', year: 'numeric' })}</p></div>
-        <div className="member-week-controls"><button className="button button-secondary" onClick={() => { const date = new Date(`${weekStart}T12:00:00`); date.setDate(date.getDate() - 7); setWeekStart(date.toISOString().slice(0, 10)); }}>Semana anterior</button><button className="button button-secondary" onClick={() => setWeekStart(currentMonday())}>Esta semana</button><button className="button button-secondary" onClick={() => { const date = new Date(`${weekStart}T12:00:00`); date.setDate(date.getDate() + 7); setWeekStart(date.toISOString().slice(0, 10)); }}>Semana siguiente</button></div>
+        <div><p className="eyebrow">RESERVA DE CLASES</p><h2>{calendarView === 'MONTH' ? 'Tu mes' : 'Tu semana'}</h2><p>{memberCalendarHeading}</p></div>
+        <div className="member-calendar-actions">
+          <div className="public-agenda-view-toggle" role="group" aria-label="Período de agenda"><button type="button" className={calendarView === 'WEEK' ? 'active' : ''} onClick={() => setCalendarView('WEEK')}>Semana</button><button type="button" className={calendarView === 'MONTH' ? 'active' : ''} onClick={() => setCalendarView('MONTH')}>Mes</button></div>
+          <div className="member-week-controls"><button className="button button-secondary" onClick={() => changeMemberPeriod(-1)}>{calendarView === 'MONTH' ? 'Mes anterior' : 'Semana anterior'}</button><button className="button button-secondary" onClick={() => { setCalendarMonth(currentMonth()); setWeekStart(currentMonday()); }}>Hoy</button><button className="button button-secondary" onClick={() => changeMemberPeriod(1)}>{calendarView === 'MONTH' ? 'Mes siguiente' : 'Semana siguiente'}</button></div>
+        </div>
       </header>
-      <div className="member-calendar-scroll"><div className="member-week-grid">{weekDates.map((dateValue) => {
+      <div className="member-calendar-scroll"><div className={`member-week-grid${calendarView === 'MONTH' ? ' month-view' : ''}`}>
+        {calendarView === 'MONTH' && Array.from({ length: memberMonthOffset }, (_, index) => <span className="member-week-day member-calendar-spacer" key={`spacer-${index}`} />)}
+        {memberDates.map((dateValue) => {
         const dayTrainings = planned.filter((training) => training.scheduled_date === dateValue);
         const date = new Date(`${dateValue}T12:00:00`);
         return <section className="member-week-day" key={dateValue}>
@@ -321,6 +405,7 @@ export function TrainingPage() {
           <div className="member-day-classes">{dayTrainings.length ? dayTrainings.map((training) => {
             const ownReservationId = training.own_reservation_id;
             const full = (training.reserved_count || 0) >= training.capacity;
+            const trainingWeek = membershipQuotas[mondayForDate(training.scheduled_date)] || membership;
             return <article className={`member-class-card${ownReservationId ? ' reserved' : ''}`} key={training.id}>
               <span className="activity-tag">{activityLabels[training.activity_type] || training.activity_type}</span>
               <strong>{training.title}</strong>
@@ -328,7 +413,7 @@ export function TrainingPage() {
               <small><Users size={13} /> {Math.max(0, training.capacity - (training.reserved_count || 0))} cupos disponibles</small>
               {ownReservationId
                 ? <button className="button button-danger" onClick={() => cancelReservation(training.id, ownReservationId)}>Cancelar cupo</button>
-                : <button className="button primary-btn" disabled={full || busy || (membership.classes_per_week != null && membership.classes_remaining_this_week <= 0)} onClick={() => makeReservation(training)}>{full ? 'Completa' : 'Reservar'}</button>}
+                : <button className="button primary-btn" disabled={full || busy || (trainingWeek?.classes_remaining_this_week != null && trainingWeek.classes_remaining_this_week <= 0)} onClick={() => makeReservation(training)}>{full ? 'Completa' : trainingWeek?.classes_remaining_this_week === 0 ? 'Sin cupos del plan' : 'Reservar'}</button>}
             </article>;
           }) : <p className="member-day-empty">Sin clases</p>}</div>
         </section>;
@@ -343,7 +428,7 @@ export function TrainingPage() {
     {isStaff && weeklySchedules.length > 0 && <details className="surface-panel weekly-schedules-panel"><summary className="weekly-schedules-summary"><span><p className="eyebrow">HORARIOS REUTILIZABLES</p><strong>Programación semanal ({weeklySchedules.length})</strong></span><span>Mostrar / ocultar</span></summary><div className="weekly-schedule-list">{weeklySchedules.map((schedule) => <article className="weekly-schedule-row" key={schedule.id}><div><strong>{schedule.title}</strong><span>{schedule.weekdays.map((day) => weekdayOptions.find(([value]) => Number(value) === day)?.[1]).filter(Boolean).join(', ')} · {schedule.start_time.slice(0, 5)} · {schedule.capacity} cupos</span><small>{schedule.ends_on ? `Vigente hasta ${new Date(`${schedule.ends_on}T12:00:00`).toLocaleDateString('es-CL')}` : 'Sin fecha de término'} · {schedule.is_active ? 'Activo' : 'Pausado'}</small></div><div className="weekly-schedule-actions"><button className="button button-secondary" onClick={() => editWeeklySchedule(schedule)}><Pencil size={15} />Editar</button><button className="button button-secondary" onClick={() => useScheduleForOneOff(schedule)}>Usar para una clase</button><button className="button button-secondary" onClick={() => toggleWeeklySchedule(schedule)}>{schedule.is_active ? <Pause size={15} /> : <Play size={15} />}{schedule.is_active ? 'Pausar' : 'Reanudar'}</button></div></article>)}</div></details>}
     {isStaff && <div className="training-agenda-filters">
       <label className="search-field"><input aria-label="Buscar clases" placeholder="Buscar por nombre o descripción..." value={agendaQuery} onChange={(event) => setAgendaQuery(event.target.value)} /></label>
-      <label className="field-label"><span>Vista</span><select className="control" value={staffView} onChange={(event) => setStaffView(event.target.value)}><option value="DAY">Un día</option><option value="WEEK">Una semana</option><option value="UPCOMING">Desde esta fecha</option></select></label>
+      <label className="field-label"><span>Vista</span><select className="control" value={staffView} onChange={(event) => setStaffView(event.target.value)}><option value="DAY">Un día</option><option value="WEEK">Una semana</option><option value="MONTH">Un mes</option></select></label>
       <label className="field-label"><span>Fecha de referencia</span><input className="control" type="date" value={staffDate} onChange={(event) => setStaffDate(event.target.value)} /></label>
       <label className="field-label"><span>Actividad</span><select className="control" value={activityFilter} onChange={(event) => setActivityFilter(event.target.value)}><option value="ALL">Todas</option>{Object.entries(activityLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
       <span className="table-count">{filteredPlanned.length} clases</span>
@@ -367,7 +452,8 @@ export function TrainingPage() {
     {roster && <div className="modal-scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) setRoster(null); }}><section className="form-dialog roster-dialog" role="dialog" aria-modal="true" aria-labelledby="attendance-dialog-title"><header className="dialog-heading"><div><p className="eyebrow">ASISTENCIA DE LA CLASE</p><h2 id="attendance-dialog-title">{roster.training.title}</h2><p className="page-description">{roster.reservations.length} alumnos inscritos · {roster.training.capacity} cupos</p></div><button className="icon-button dialog-close" onClick={() => setRoster(null)} aria-label="Cerrar"><X size={19} /></button></header>{error && <div className="notice notice-error" role="alert">{error}</div>}<div className="roster-list">{rosterLoading ? <div className="empty-state">Cargando alumnos inscritos...</div> : roster.reservations.length ? roster.reservations.map((reservation) => {
       const attendanceRecord = attendance.find((item) => item.training === roster.training.id && item.athlete === reservation.athlete);
       const savingAttendance = attendanceSavingId === reservation.id;
-      return <div className="roster-row" key={reservation.id}><div className="roster-person"><span className="roster-avatar">{reservation.athlete_name?.slice(0, 1) || 'D'}</span><div><strong>{reservation.athlete_name || `Deportista #${reservation.athlete}`}</strong><small>{attendanceRecord ? `Estado: ${attendanceLabels[attendanceRecord.status]}` : 'Pendiente de asistencia'}</small></div></div><div className="roster-controls"><button type="button" className={`button attendance-choice${attendanceRecord?.status === 'PRESENT' ? ' selected-present' : ''}`} disabled={savingAttendance || attendanceRecord?.status === 'PRESENT'} onClick={() => markAttendance(roster.training, reservation, 'PRESENT')}>{savingAttendance ? 'Guardando...' : 'Presente'}</button><button type="button" className={`button attendance-choice${attendanceRecord?.status === 'ABSENT' ? ' selected-absent' : ''}`} disabled={savingAttendance || attendanceRecord?.status === 'ABSENT'} onClick={() => markAttendance(roster.training, reservation, 'ABSENT')}>Ausente</button><button className="icon-button delete-action" title="Cancelar inscripción" aria-label="Cancelar inscripción" onClick={() => cancelReservation(roster.training.id, reservation.id)}><X size={16} /></button></div></div>;
+      const genderEstimate = estimateGenderFromName(reservation.athlete_name);
+      return <div className="roster-row" key={reservation.id}><div className="roster-person"><span className="roster-avatar">{reservation.athlete_name?.slice(0, 1) || 'D'}</span><div><strong>{reservation.athlete_name || `Deportista #${reservation.athlete}`}</strong>{genderEstimate && <small className="gender-estimate" title="Estimación automática basada en el nombre; puede ser inexacta.">{genderEstimate} · estimación por nombre</small>}<small>{attendanceRecord ? `Estado: ${attendanceLabels[attendanceRecord.status]}` : 'Pendiente de asistencia'}</small></div></div><div className="roster-controls"><button type="button" className={`button attendance-choice${attendanceRecord?.status === 'PRESENT' ? ' selected-present' : ''}`} disabled={savingAttendance || attendanceRecord?.status === 'PRESENT'} onClick={() => markAttendance(roster.training, reservation, 'PRESENT')}>{savingAttendance ? 'Guardando...' : 'Presente'}</button><button type="button" className={`button attendance-choice${attendanceRecord?.status === 'ABSENT' ? ' selected-absent' : ''}`} disabled={savingAttendance || attendanceRecord?.status === 'ABSENT'} onClick={() => markAttendance(roster.training, reservation, 'ABSENT')}>Ausente</button><button className="icon-button delete-action" title="Cancelar inscripción" aria-label="Cancelar inscripción" onClick={() => cancelReservation(roster.training.id, reservation.id)}><X size={16} /></button></div></div>;
     }) : <div className="empty-state">Aún no hay alumnos inscritos en esta clase.</div>}</div><footer className="dialog-actions roster-footer"><button className="button button-secondary" onClick={() => setRoster(null)}>Cerrar asistencia</button></footer></section></div>}
   </section>;
 }

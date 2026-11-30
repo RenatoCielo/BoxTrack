@@ -3,6 +3,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 
 from django.urls import reverse
 from django.utils import timezone
+from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
@@ -11,6 +12,7 @@ from apps.athletes.models import Athlete
 from apps.clubs.models import Club, Plan, PlanMembership
 from apps.competitions.models import FightAgreement, FightBout
 from apps.store.models import StoreSettings
+from apps.trainings.models import WeeklyTrainingSchedule
 
 
 class ClubVerificationTests(APITestCase):
@@ -205,6 +207,291 @@ class PublicClubAndPlanTests(APITestCase):
             {'id', 'name', 'description', 'price', 'duration', 'classes_per_week', 'is_premium'},
         )
 
+    def test_public_schedule_returns_only_the_requested_month_window(self):
+        today = timezone.localdate()
+        WeeklyTrainingSchedule.objects.create(
+            club=self.public_club,
+            title='Boxeo semanal',
+            weekdays=[today.weekday()],
+            starts_on=today,
+            start_time='18:00:00',
+        )
+        response = self.client.get(
+            reverse('public-club-schedule', kwargs={'club_id': self.public_club.pk}),
+            {'start': today.isoformat(), 'end': (today + timedelta(days=30)).isoformat()},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(all(today <= item['scheduled_date'] <= today + timedelta(days=30) for item in response.data))
+        self.assertTrue(response.data)
+
+    def test_public_schedule_rejects_ranges_over_one_month(self):
+        today = timezone.localdate()
+        response = self.client.get(
+            reverse('public-club-schedule', kwargs={'club_id': self.public_club.pk}),
+            {'start': today.isoformat(), 'end': (today + timedelta(days=31)).isoformat()},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_logged_in_athlete_can_request_a_plan_with_transfer_proof(self):
+        athlete_role = Role.objects.create(name='ATHLETE', description='Deportista')
+        athlete_user = User.objects.create_user(
+            username='existing-boxer',
+            password='Password123!',
+            club=self.public_club,
+            role=athlete_role,
+        )
+        athlete = Athlete.objects.create(
+            club=self.public_club,
+            user=athlete_user,
+            first_name='Mateo',
+            last_name='Boxeador',
+            status='ACTIVE',
+        )
+        self.client.force_authenticate(user=athlete_user)
+
+        response = self.client.post(reverse('athlete-membership-request'), {
+            'plan': str(self.active_plan.pk),
+            'proof': SimpleUploadedFile(
+                'transfer.pdf',
+                b'%PDF-1.7 sample receipt',
+                content_type='application/pdf',
+            ),
+        }, format='multipart')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        membership = PlanMembership.objects.get(user=athlete_user)
+        self.assertEqual(membership.athlete, athlete)
+        self.assertEqual(membership.status, 'PENDING')
+        self.assertEqual(self.client.get(reverse('athlete-membership')).data['plan_name'], self.active_plan.name)
+
+    def test_logged_in_athlete_cannot_request_a_second_pending_plan(self):
+        athlete_role = Role.objects.create(name='ATHLETE', description='Deportista')
+        athlete_user = User.objects.create_user(
+            username='existing-boxer',
+            password='Password123!',
+            club=self.public_club,
+            role=athlete_role,
+        )
+        athlete = Athlete.objects.create(
+            club=self.public_club,
+            user=athlete_user,
+            first_name='Mateo',
+            last_name='Boxeador',
+            status='ACTIVE',
+        )
+        PlanMembership.objects.create(
+            club=self.public_club,
+            plan=self.active_plan,
+            user=athlete_user,
+            athlete=athlete,
+            price_at_signup=self.active_plan.price,
+            payment_proof=SimpleUploadedFile('old.pdf', b'%PDF-1.7 sample receipt', content_type='application/pdf'),
+        )
+        self.client.force_authenticate(user=athlete_user)
+
+        response = self.client.post(reverse('athlete-membership-request'), {
+            'plan': str(self.active_plan.pk),
+            'proof': SimpleUploadedFile(
+                'transfer.pdf',
+                b'%PDF-1.7 sample receipt',
+                content_type='application/pdf',
+            ),
+        }, format='multipart')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_expired_membership_does_not_block_a_new_plan_request(self):
+        athlete_role = Role.objects.create(name='ATHLETE', description='Deportista')
+        athlete_user = User.objects.create_user(
+            username='returning-boxer',
+            password='Password123!',
+            club=self.public_club,
+            role=athlete_role,
+        )
+        athlete = Athlete.objects.create(
+            club=self.public_club,
+            user=athlete_user,
+            first_name='Mateo',
+            last_name='Boxeador',
+            status='ACTIVE',
+        )
+        expired_membership = PlanMembership.objects.create(
+            club=self.public_club,
+            plan=self.active_plan,
+            user=athlete_user,
+            athlete=athlete,
+            price_at_signup=self.active_plan.price,
+            payment_proof=SimpleUploadedFile('old.pdf', b'%PDF-1.7 sample receipt', content_type='application/pdf'),
+            status='ACTIVE',
+            starts_on=timezone.localdate() - timedelta(days=60),
+            expires_on=timezone.localdate() - timedelta(days=1),
+        )
+        self.client.force_authenticate(user=athlete_user)
+
+        response = self.client.post(reverse('athlete-membership-request'), {
+            'plan': str(self.active_plan.pk),
+            'proof': SimpleUploadedFile(
+                'transfer.pdf',
+                b'%PDF-1.7 sample receipt',
+                content_type='application/pdf',
+            ),
+        }, format='multipart')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        expired_membership.refresh_from_db()
+        self.assertEqual(expired_membership.status, 'EXPIRED')
+        self.assertEqual(PlanMembership.objects.filter(user=athlete_user, status='PENDING').count(), 1)
+
+    def test_active_athlete_can_request_and_schedule_a_renewal(self):
+        athlete_role, _ = Role.objects.get_or_create(name='ATHLETE', defaults={'description': 'Deportista'})
+        athlete_user = User.objects.create_user(
+            username='renewing-boxer',
+            password='Password123!',
+            club=self.public_club,
+            role=athlete_role,
+        )
+        athlete = Athlete.objects.create(
+            club=self.public_club,
+            user=athlete_user,
+            first_name='Mateo',
+            last_name='Boxeador',
+            status='ACTIVE',
+        )
+        today = timezone.localdate()
+        current = PlanMembership.objects.create(
+            club=self.public_club,
+            plan=self.active_plan,
+            user=athlete_user,
+            athlete=athlete,
+            price_at_signup=self.active_plan.price,
+            status='ACTIVE',
+            starts_on=today - timedelta(days=20),
+            expires_on=today + timedelta(days=10),
+        )
+        self.client.force_authenticate(user=athlete_user)
+
+        request = self.client.post(reverse('athlete-membership-request'), {
+            'plan': str(self.active_plan.pk),
+            'payment_method': 'BANK_TRANSFER',
+            'proof': SimpleUploadedFile(
+                'renewal.pdf',
+                b'%PDF-1.7 renewal receipt',
+                content_type='application/pdf',
+            ),
+        }, format='multipart')
+        renewal = PlanMembership.objects.get(user=athlete_user, status='PENDING')
+        starts_on = current.expires_on + timedelta(days=1)
+
+        self.client.force_authenticate(user=self.admin)
+        approval = self.client.post(
+            reverse('membership-review', kwargs={'pk': renewal.pk}),
+            {
+                'decision': 'APPROVE',
+                'starts_on': starts_on.isoformat(),
+                'expires_on': (starts_on + timedelta(days=30)).isoformat(),
+            },
+            format='json',
+        )
+
+        self.assertEqual(request.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(approval.status_code, status.HTTP_200_OK)
+        current.refresh_from_db()
+        renewal.refresh_from_db()
+        self.assertEqual(current.status, 'ACTIVE')
+        self.assertEqual(renewal.status, 'SCHEDULED')
+        self.assertEqual(renewal.starts_on, starts_on)
+
+        self.client.force_authenticate(user=athlete_user)
+        membership_response = self.client.get(reverse('athlete-membership'))
+        self.assertEqual(membership_response.data['status'], 'ACTIVE')
+        self.assertEqual(membership_response.data['next_membership']['status'], 'SCHEDULED')
+
+    def test_webpay_simulation_requires_payment_before_admin_approval(self):
+        athlete_role, _ = Role.objects.get_or_create(name='ATHLETE', defaults={'description': 'Deportista'})
+        athlete_user = User.objects.create_user(
+            username='webpay-boxer',
+            password='Password123!',
+            club=self.public_club,
+            role=athlete_role,
+        )
+        athlete = Athlete.objects.create(
+            club=self.public_club,
+            user=athlete_user,
+            first_name='Ana',
+            last_name='Boxeadora',
+            status='ACTIVE',
+        )
+        self.client.force_authenticate(user=athlete_user)
+
+        with override_settings(DEBUG=True):
+            request = self.client.post(
+                reverse('athlete-membership-request'),
+                {'plan': str(self.active_plan.pk), 'payment_method': 'WEBPAY'},
+                format='multipart',
+            )
+            membership = PlanMembership.objects.get(user=athlete_user)
+            self.client.force_authenticate(user=self.admin)
+            unpaid_approval = self.client.post(
+                reverse('membership-review', kwargs={'pk': membership.pk}),
+                {
+                    'decision': 'APPROVE',
+                    'starts_on': timezone.localdate().isoformat(),
+                    'expires_on': (timezone.localdate() + timedelta(days=30)).isoformat(),
+                },
+                format='json',
+            )
+            self.client.force_authenticate(user=athlete_user)
+            payment = self.client.post(
+                reverse('membership-webpay-simulation', kwargs={'pk': membership.pk}),
+                {'decision': 'APPROVE'},
+                format='json',
+            )
+
+        self.assertEqual(request.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(membership.payment_proof)
+        self.assertEqual(unpaid_approval.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(payment.status_code, status.HTTP_200_OK)
+        self.assertEqual(payment.data['payment_status'], 'PAID')
+        self.assertEqual(payment.data['status'], 'PENDING')
+
+    def test_athlete_can_cancel_at_period_end_without_losing_current_access(self):
+        athlete_role, _ = Role.objects.get_or_create(name='ATHLETE', defaults={'description': 'Deportista'})
+        athlete_user = User.objects.create_user(
+            username='cancel-boxer',
+            password='Password123!',
+            club=self.public_club,
+            role=athlete_role,
+        )
+        athlete = Athlete.objects.create(
+            club=self.public_club,
+            user=athlete_user,
+            first_name='Ana',
+            last_name='Boxeadora',
+            status='ACTIVE',
+        )
+        expires_on = timezone.localdate() + timedelta(days=12)
+        membership = PlanMembership.objects.create(
+            club=self.public_club,
+            plan=self.active_plan,
+            user=athlete_user,
+            athlete=athlete,
+            price_at_signup=self.active_plan.price,
+            status='ACTIVE',
+            starts_on=timezone.localdate() - timedelta(days=3),
+            expires_on=expires_on,
+        )
+        self.client.force_authenticate(user=athlete_user)
+
+        response = self.client.post(reverse('athlete-membership-cancel'), {'cancel': True}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        membership.refresh_from_db()
+        self.assertTrue(membership.cancel_at_period_end)
+        self.assertEqual(membership.status, 'ACTIVE')
+        self.assertEqual(membership.expires_on, expires_on)
+
     def test_public_visitor_can_apply_for_a_plan_with_a_transfer_proof(self):
         response = self.client.post(
             reverse('public-membership-signup', kwargs={'club_id': self.public_club.pk}),
@@ -275,6 +562,34 @@ class PublicClubAndPlanTests(APITestCase):
         current_response = self.client.get(reverse('current-membership'))
         self.assertEqual(current_response.status_code, status.HTTP_200_OK)
         self.assertEqual(current_response.data['plan_name'], self.active_plan.name)
+
+    def test_future_membership_start_keeps_approved_account_usable(self):
+        signup = self.client.post(
+            reverse('public-membership-signup', kwargs={'club_id': self.public_club.pk}),
+            self.membership_signup_data(username='future-boxer', email='future-boxer@test.com'),
+            format='multipart',
+        )
+        membership = PlanMembership.objects.get(user__username='future-boxer')
+        starts_on = timezone.localdate() + timedelta(days=5)
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.post(
+            reverse('membership-review', kwargs={'pk': membership.pk}),
+            {
+                'decision': 'APPROVE',
+                'starts_on': starts_on.isoformat(),
+                'expires_on': (starts_on + timedelta(days=30)).isoformat(),
+            },
+            format='json',
+        )
+
+        self.assertEqual(signup.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        membership.refresh_from_db()
+        self.assertEqual(membership.status, 'SCHEDULED')
+        self.assertTrue(membership.user.is_active)
+        self.assertEqual(membership.athlete.status, 'ACTIVE')
+        self.assertEqual(membership.athlete.admission_date, starts_on)
 
     def test_only_the_club_admin_can_review_and_download_membership_proofs(self):
         self.client.post(

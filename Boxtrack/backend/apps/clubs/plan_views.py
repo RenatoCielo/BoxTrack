@@ -7,7 +7,7 @@ from apps.clubs.serializers import (
     ClubBrandSettingsSerializer, ClubPublicationSerializer, PlanSerializer,
     PublicSiteSettingsSerializer,
 )
-from apps.common.permissions import AdminOnlyPermission, SuperuserOnlyPermission
+from apps.common.permissions import AdminOnlyPermission, SuperuserOnlyPermission, user_role
 
 
 class ClubPublicationPermission(AdminOnlyPermission):
@@ -26,13 +26,26 @@ class ClubAdminSettingsPermission(AdminOnlyPermission):
         )
 
 
+class PlanCatalogPermission(AdminOnlyPermission):
+    def has_permission(self, request, view):
+        if (
+            request.method in permissions.SAFE_METHODS
+            and user_role(request.user) == 'ATHLETE'
+            and request.user.club_id
+        ):
+            return True
+        return super().has_permission(request, view)
+
+
 class PlanListCreateView(generics.ListCreateAPIView):
     serializer_class = PlanSerializer
-    permission_classes = [permissions.IsAuthenticated, AdminOnlyPermission]
+    permission_classes = [permissions.IsAuthenticated, PlanCatalogPermission]
 
     def get_queryset(self):
         queryset = Plan.objects.select_related('club')
-        if not self.request.user.is_superuser:
+        if user_role(self.request.user) == 'ATHLETE':
+            queryset = queryset.filter(club_id=self.request.user.club_id, is_active=True)
+        elif not self.request.user.is_superuser:
             queryset = queryset.filter(club_id=self.request.user.club_id)
         return queryset
 

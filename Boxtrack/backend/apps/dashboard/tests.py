@@ -79,3 +79,34 @@ class DashboardSummaryTests(APITestCase):
         response = self.client.get(reverse('dashboard-summary'))
 
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_dashboard_returns_period_trend_and_attendance_breakdown(self):
+        response = self.client.get(reverse('dashboard-summary'), {'period': 7})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['period_days'], 7)
+        self.assertEqual(response.data['attendance_rate'], 100)
+        self.assertEqual(response.data['attendance_by_status'][0], {'status': 'PRESENT', 'count': 1})
+        self.assertEqual(len(response.data['attendance_trend']), 7)
+
+    def test_superuser_can_filter_dashboard_by_club(self):
+        other_club = Club.objects.create(name='Otro gimnasio', email='otro-dashboard@test.com')
+        superuser = User.objects.create_superuser(
+            username='dashboard-superuser',
+            email='dashboard-superuser@test.com',
+            password='Password123!',
+        )
+        self.client.force_authenticate(user=superuser)
+
+        response = self.client.get(reverse('dashboard-summary'), {'club_id': other_club.pk, 'period': 30})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['selected_club_id'], other_club.pk)
+        self.assertEqual(response.data['clubs_total'], 1)
+        self.assertEqual(response.data['athletes_active'], 0)
+        self.assertEqual(response.data['club_breakdown'], [])
+
+    def test_dashboard_rejects_unsupported_period(self):
+        response = self.client.get(reverse('dashboard-summary'), {'period': 45})
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)

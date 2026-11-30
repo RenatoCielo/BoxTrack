@@ -24,7 +24,7 @@ def save_attendance_with_quota(serializer):
     with transaction.atomic():
         membership = PlanMembership.objects.select_for_update().filter(
             athlete=athlete,
-            status='ACTIVE',
+            status__in=('ACTIVE', 'SCHEDULED'),
             starts_on__lte=training.scheduled_date,
             expires_on__gte=training.scheduled_date,
         ).select_related('plan').first()

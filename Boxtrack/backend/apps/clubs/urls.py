@@ -12,8 +12,9 @@ from apps.clubs.plan_views import (
     PublicSiteSettingsView,
 )
 from apps.clubs.membership_views import (
-    ClubMembershipListView, CurrentMembershipView, MembershipProofDownloadView,
-    MembershipReviewView,
+    AthleteMembershipRequestView, AthleteMembershipView, ClubMembershipListView,
+    CurrentMembershipView, MembershipCancelView, MembershipProofDownloadView,
+    MembershipReviewView, MembershipWebpaySimulationView,
 )
 
 urlpatterns = [
@@ -21,6 +22,10 @@ urlpatterns = [
     path('pending/', ClubPendingListView.as_view(), name='club-pending-list'),
     path('memberships/', ClubMembershipListView.as_view(), name='club-memberships'),
     path('memberships/current/', CurrentMembershipView.as_view(), name='current-membership'),
+    path('memberships/mine/', AthleteMembershipView.as_view(), name='athlete-membership'),
+    path('memberships/request/', AthleteMembershipRequestView.as_view(), name='athlete-membership-request'),
+    path('memberships/cancel/', MembershipCancelView.as_view(), name='athlete-membership-cancel'),
+    path('memberships/<int:pk>/webpay-simulation/', MembershipWebpaySimulationView.as_view(), name='membership-webpay-simulation'),
     path('memberships/<int:pk>/review/', MembershipReviewView.as_view(), name='membership-review'),
     path('memberships/<int:pk>/proof/', MembershipProofDownloadView.as_view(), name='membership-proof'),
     path('plans/', PlanListCreateView.as_view(), name='club-plans'),

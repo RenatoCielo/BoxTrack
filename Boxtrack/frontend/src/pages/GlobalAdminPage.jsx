@@ -1,9 +1,36 @@
 import { useEffect, useState } from 'react';
-import { ImagePlus, Save, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import { CalendarDays, ChevronLeft, ChevronRight, Clock3, ImagePlus, Save, ShieldAlert, ShieldCheck, Users, X, Building2, ClipboardCheck } from 'lucide-react';
 import { api, getErrorMessage, readCollection } from '../services/api';
+import { DashboardVisuals } from './DashboardVisuals';
+import { Link } from 'react-router-dom';
+
+const today = () => {
+  const date = new Date();
+  date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
+  return date.toISOString().slice(0, 10);
+};
+const localDateString = (date) => {
+  const value = new Date(date);
+  value.setMinutes(value.getMinutes() - value.getTimezoneOffset());
+  return value.toISOString().slice(0, 10);
+};
+const activityLabels = { TECHNICAL: 'Técnica', TACTICAL: 'Táctica', PHYSICAL: 'Preparación física', SPARRING: 'Sparring', COMPETITION: 'Preparación competitiva' };
+const numberFormat = new Intl.NumberFormat('es-CL');
 
 export function GlobalAdminPage() {
   const [clubs, setClubs] = useState([]);
+  const [allClubs, setAllClubs] = useState([]);
+  const [selectedClubId, setSelectedClubId] = useState('');
+  const [dashboardClubId, setDashboardClubId] = useState('');
+  const [dashboardClubStatus, setDashboardClubStatus] = useState('');
+  const [dashboardPeriod, setDashboardPeriod] = useState(30);
+  const [dashboardSummary, setDashboardSummary] = useState(null);
+  const [dashboardError, setDashboardError] = useState('');
+  const [agendaView, setAgendaView] = useState('WEEK');
+  const [agendaAnchor, setAgendaAnchor] = useState(today);
+  const [agendaTrainings, setAgendaTrainings] = useState([]);
+  const [agendaLoading, setAgendaLoading] = useState(false);
+  const [agendaError, setAgendaError] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [siteSettings, setSiteSettings] = useState({ headline: '', intro: '' });
@@ -27,6 +54,58 @@ export function GlobalAdminPage() {
 
     return () => { active = false; };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    readCollection('/clubs/')
+      .then((data) => {
+        if (!active) return;
+        setAllClubs(data);
+        setSelectedClubId((current) => current || (data[0] ? String(data[0].id) : ''));
+      })
+      .catch((requestError) => {
+        if (active) setAgendaError(getErrorMessage(requestError));
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    setDashboardError('');
+    api.get('/dashboard/', {
+      params: {
+        period: dashboardPeriod,
+        club_id: dashboardClubId,
+        club_status: dashboardClubStatus,
+      },
+    }).then(({ data }) => {
+      if (active) setDashboardSummary(data);
+    }).catch((requestError) => {
+      if (active) setDashboardError(getErrorMessage(requestError));
+    });
+    return () => { active = false; };
+  }, [dashboardClubId, dashboardClubStatus, dashboardPeriod]);
+
+  useEffect(() => {
+    if (!selectedClubId) {
+      setAgendaTrainings([]);
+      return undefined;
+    }
+    let active = true;
+    setAgendaLoading(true);
+    setAgendaError('');
+    readCollection(`/trainings/?club_id=${selectedClubId}`)
+      .then((data) => {
+        if (active) setAgendaTrainings(data.filter((training) => training.status === 'SCHEDULED'));
+      })
+      .catch((requestError) => {
+        if (active) setAgendaError(getErrorMessage(requestError));
+      })
+      .finally(() => {
+        if (active) setAgendaLoading(false);
+      });
+    return () => { active = false; };
+  }, [selectedClubId]);
 
   useEffect(() => {
     let active = true;
@@ -108,18 +187,58 @@ export function GlobalAdminPage() {
     setRemoveImage(false);
   };
   const previewSource = imagePreview || (removeImage ? '/fight-night-default.svg' : promotionImage || '/fight-night-default.svg');
+  const agendaStartDate = new Date(`${agendaAnchor}T12:00:00`);
+  if (agendaView === 'WEEK') agendaStartDate.setDate(agendaStartDate.getDate() - ((agendaStartDate.getDay() + 6) % 7));
+  else agendaStartDate.setDate(1);
+  const agendaEndDate = new Date(agendaStartDate);
+  if (agendaView === 'WEEK') agendaEndDate.setDate(agendaEndDate.getDate() + 6);
+  else agendaEndDate.setMonth(agendaEndDate.getMonth() + 1, 0);
+  const agendaStart = localDateString(agendaStartDate);
+  const agendaEnd = localDateString(agendaEndDate);
+  const agendaDates = Array.from({ length: Math.round((agendaEndDate - agendaStartDate) / 86400000) + 1 }, (_, index) => {
+    const date = new Date(agendaStartDate);
+    date.setDate(date.getDate() + index);
+    return localDateString(date);
+  });
+  const changeAgenda = (direction) => {
+    const date = new Date(`${agendaAnchor}T12:00:00`);
+    if (agendaView === 'WEEK') date.setDate(date.getDate() + direction * 7);
+    else date.setMonth(date.getMonth() + direction, 1);
+    setAgendaAnchor(localDateString(date));
+  };
+  const agendaLabel = agendaView === 'WEEK'
+    ? `${new Date(`${agendaStart}T12:00:00`).toLocaleDateString('es-CL', { day: 'numeric', month: 'short' })} – ${agendaEndDate.toLocaleDateString('es-CL', { day: 'numeric', month: 'long', year: 'numeric' })}`
+    : agendaStartDate.toLocaleDateString('es-CL', { month: 'long', year: 'numeric' });
+  const selectedClub = allClubs.find((club) => String(club.id) === selectedClubId);
 
   return (
     <section className="page-stack">
       <header className="page-heading">
         <div>
           <p className="eyebrow">ADMINISTRACIÓN GLOBAL</p>
-          <h1>Revisión de clubes</h1>
-          <p className="page-description">Revisa la documentación de cada club y aprueba o rechaza su activación.</p>
+          <h1>Panel de control</h1>
+          <p className="page-description">Actividad global, rendimiento por gimnasio y solicitudes de revisión.</p>
         </div>
       </header>
 
       {error && <div className="notice notice-error">{error}</div>}
+
+      <section className="global-dashboard-section">
+        <div className="dashboard-toolbar global-dashboard-filters">
+          <label className="field-label"><span>Gimnasio</span><select className="control" value={dashboardClubId} onChange={(event) => setDashboardClubId(event.target.value)}><option value="">Todos los gimnasios</option>{allClubs.map((club) => <option key={club.id} value={club.id}>{club.name}</option>)}</select></label>
+          <label className="field-label"><span>Estado del gimnasio</span><select className="control" value={dashboardClubStatus} onChange={(event) => setDashboardClubStatus(event.target.value)}><option value="">Todos los estados</option><option value="APPROVED">Aprobados</option><option value="PENDING">Pendientes</option><option value="REJECTED">Rechazados</option></select></label>
+          <label className="field-label"><span>Período</span><select className="control" value={dashboardPeriod} onChange={(event) => setDashboardPeriod(Number(event.target.value))}><option value={7}>Últimos 7 días</option><option value={30}>Últimos 30 días</option><option value={90}>Últimos 90 días</option><option value={365}>Últimos 12 meses</option></select></label>
+        </div>
+        {dashboardError && <div className="notice notice-error" role="alert">{dashboardError}</div>}
+        <div className="dashboard-metrics">
+          <article className="metric-card"><div className="metric-icon tone-green"><Building2 size={19} /></div><div><span>Gimnasios</span><strong>{dashboardSummary ? numberFormat.format(dashboardSummary.clubs_total) : '—'}</strong></div><span className="metric-caption">{dashboardSummary ? `${numberFormat.format(dashboardSummary.clubs_active)} activos` : 'Cargando...'}</span></article>
+          <article className="metric-card"><div className="metric-icon tone-red"><Users size={19} /></div><div><span>Deportistas activos</span><strong>{dashboardSummary ? numberFormat.format(dashboardSummary.athletes_active) : '—'}</strong></div><span className="metric-caption">Según filtros</span></article>
+          <article className="metric-card"><div className="metric-icon tone-blue"><CalendarDays size={19} /></div><div><span>Clases en el período</span><strong>{dashboardSummary ? numberFormat.format(dashboardSummary.trainings_total) : '—'}</strong></div><span className="metric-caption">Últimos {dashboardPeriod} días</span></article>
+          <article className="metric-card"><div className="metric-icon tone-gold"><ClipboardCheck size={19} /></div><div><span>Asistencia positiva</span><strong>{dashboardSummary ? `${dashboardSummary.attendance_rate}%` : '—'}</strong></div><span className="metric-caption">Solicitudes pendientes: {dashboardSummary ? dashboardSummary.memberships_pending : '—'}</span></article>
+        </div>
+        {dashboardSummary && <DashboardVisuals summary={dashboardSummary} global />}
+        <div className="global-review-shortcut"><div><strong>Revisión de gimnasios</strong><span>{clubs.length} solicitudes esperan validación.</span></div><Link className="button button-secondary" to="#club-review">Ver solicitudes</Link></div>
+      </section>
 
       <form className="surface-panel global-showcase-panel" onSubmit={saveShowcase}>
         <header className="section-heading"><div><p className="eyebrow">PORTADA PÚBLICA</p><h2>Promoción de próximos combates</h2></div><ImagePlus size={20} /></header>
@@ -138,6 +257,26 @@ export function GlobalAdminPage() {
         {showcaseError && <div className="notice notice-error" role="alert">{showcaseError}</div>}
       </form>
 
+      <section className="surface-panel global-agenda-panel">
+        <header className="section-heading"><div><p className="eyebrow">AGENDA POR GIMNASIO</p><h2>Horarios y clases</h2></div><CalendarDays size={20} /></header>
+        <div className="global-agenda-controls">
+          <label className="field-label"><span>Gimnasio</span><select className="control" value={selectedClubId} onChange={(event) => setSelectedClubId(event.target.value)}><option value="">Selecciona un gimnasio</option>{allClubs.map((club) => <option key={club.id} value={club.id}>{club.name}</option>)}</select></label>
+          <div className="public-agenda-view-toggle" role="group" aria-label="Período de agenda"><button type="button" className={agendaView === 'WEEK' ? 'active' : ''} onClick={() => setAgendaView('WEEK')}>Semana</button><button type="button" className={agendaView === 'MONTH' ? 'active' : ''} onClick={() => setAgendaView('MONTH')}>Mes</button></div>
+          <div className="public-agenda-navigation"><button type="button" className="icon-button" onClick={() => changeAgenda(-1)} aria-label="Período anterior"><ChevronLeft size={18} /></button><strong>{agendaLabel}</strong><button type="button" className="icon-button" onClick={() => changeAgenda(1)} aria-label="Período siguiente"><ChevronRight size={18} /></button><button type="button" className="button button-secondary" onClick={() => setAgendaAnchor(today())}>Hoy</button></div>
+        </div>
+        {selectedClub && <p className="global-agenda-club-name">{selectedClub.name}</p>}
+        {agendaError && <div className="notice notice-error" role="alert">{agendaError}</div>}
+        {agendaLoading ? <div className="empty-state">Cargando agenda del gimnasio...</div> : selectedClubId ? <div className={`public-agenda-grid ${agendaView === 'MONTH' ? 'is-month' : ''}`}>
+          {agendaView === 'MONTH' && Array.from({ length: (agendaStartDate.getDay() + 6) % 7 }, (_, index) => <span className="public-agenda-cell public-agenda-spacer" key={`spacer-${index}`} />)}
+          {agendaDates.map((dateValue) => {
+            const date = new Date(`${dateValue}T12:00:00`);
+            const dayTrainings = agendaTrainings.filter((training) => training.scheduled_date === dateValue);
+            return <article className={`public-agenda-cell${dayTrainings.length ? ' has-classes' : ''}`} key={dateValue}><header><span>{date.toLocaleDateString('es-CL', { weekday: 'short' })}</span><strong>{date.getDate()}</strong></header><div>{dayTrainings.map((training) => <div className="public-agenda-class" key={training.id}><strong>{training.title}</strong><span><Clock3 size={13} />{training.start_time.slice(0, 5)} · {training.duration_minutes} min</span><small>{activityLabels[training.activity_type] || training.activity_type} · <Users size={12} /> {training.reserved_count}/{training.capacity}</small></div>)}</div></article>;
+          })}
+        </div> : <div className="empty-state">Selecciona un gimnasio para consultar su agenda.</div>}
+      </section>
+
+      <div id="club-review" className="global-review-section">
       {!clubs.length ? (
         <div className="empty-state">No hay clubes pendientes de revisión.</div>
       ) : (
@@ -163,6 +302,7 @@ export function GlobalAdminPage() {
           </div>
         </div>
       )}
+      </div>
     </section>
   );
 }

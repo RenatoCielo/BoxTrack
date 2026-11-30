@@ -15,6 +15,7 @@ const today = () => {
 const statusLabels = {
   PENDING: 'Pendiente',
   ACTIVE: 'Activo',
+  SCHEDULED: 'Programado',
   REJECTED: 'Rechazado',
   EXPIRED: 'Vencido'
 };
@@ -46,7 +47,7 @@ export function MembershipsPage() {
   const openReview = (membership, nextDecision) => {
     setReviewTarget(membership);
     setDecision(nextDecision);
-    setValues({ starts_on: today(), expires_on: '', note: '' });
+    setValues({ starts_on: membership.suggested_start_on || today(), expires_on: '', note: '' });
     setError('');
   };
 
@@ -55,14 +56,18 @@ export function MembershipsPage() {
     setBusy(true);
     setError('');
     try {
-      await api.post(`/clubs/memberships/${reviewTarget.id}/review/`, {
+      const { data } = await api.post(`/clubs/memberships/${reviewTarget.id}/review/`, {
         decision,
         starts_on: values.starts_on,
         expires_on: values.expires_on,
         note: values.note
       });
       setReviewTarget(null);
-      setNotice(decision === 'APPROVE' ? 'Membresía aprobada y cuenta activada.' : 'Solicitud rechazada.');
+      setNotice(decision === 'APPROVE'
+        ? data.status === 'SCHEDULED'
+          ? 'Renovación aprobada y programada para el vencimiento del plan actual.'
+          : 'Membresía aprobada.'
+        : 'Solicitud rechazada.');
       await load();
     } catch (requestError) {
       setError(getErrorMessage(requestError));
@@ -92,7 +97,7 @@ export function MembershipsPage() {
   const reviewed = memberships.filter((item) => item.status !== 'PENDING');
 
   return <section className="page-stack">
-    <header className="page-heading"><div><p className="eyebrow">INGRESOS Y CONTRATOS</p><h1>Solicitudes de planes</h1><p className="page-description">Revisa comprobantes, aprueba el ingreso y define la vigencia del plan contratado.</p></div></header>
+    <header className="page-heading"><div><p className="eyebrow">INGRESOS Y CONTRATOS</p><h1>Solicitudes de planes</h1><p className="page-description">Revisa pagos y comprobantes, aprueba el ingreso y define la vigencia del plan contratado.</p></div></header>
     {notice && <div className="notice notice-success" role="status">{notice}<button className="icon-button" onClick={() => setNotice('')} aria-label="Cerrar aviso"><X size={15} /></button></div>}
     {error && <div className="notice notice-error" role="alert">{error}</div>}
     {loading ? <div className="empty-state">Cargando solicitudes...</div> : <>
@@ -100,8 +105,8 @@ export function MembershipsPage() {
         <div className="section-heading"><div><p className="eyebrow">POR REVISAR</p><h2>{pending.length} solicitudes pendientes</h2></div></div>
         {pending.length ? <div className="membership-list">{pending.map((membership) => <article className="membership-row" key={membership.id}>
           <div className="membership-person"><span className="roster-avatar">{membership.athlete_name?.slice(0, 1) || 'D'}</span><div><strong>{membership.athlete_name}</strong><small>{membership.user_email} · Solicitud {formatDate(membership.created_at?.slice(0, 10))}</small></div></div>
-          <div className="membership-plan"><strong>{membership.plan_name}</strong><span>{membership.plan_duration} · {membership.classes_per_week == null ? 'Ilimitadas' : `${membership.classes_per_week} clases/semana`}</span><small>${Number(membership.price_at_signup).toLocaleString('es-CL')} CLP</small></div>
-          <div className="membership-actions"><button className="button button-secondary" disabled={!membership.has_payment_proof} onClick={() => downloadProof(membership)}><Download size={15} /> Comprobante</button><button className="button primary-btn" onClick={() => openReview(membership, 'APPROVE')}><Check size={15} /> Aprobar</button><button className="button button-danger" onClick={() => openReview(membership, 'REJECT')}><X size={15} /> Rechazar</button></div>
+          <div className="membership-plan"><strong>{membership.plan_name}</strong><span>{membership.plan_duration} · {membership.classes_per_week == null ? 'Ilimitadas' : `${membership.classes_per_week} clases/semana`}</span><small>${Number(membership.price_at_signup).toLocaleString('es-CL')} CLP · {membership.payment_method === 'WEBPAY' ? `Webpay de prueba · ${membership.payment_status === 'PAID' ? 'pagado' : 'pago pendiente'}` : 'Transferencia · comprobante recibido'}</small></div>
+          <div className="membership-actions"><button className="button button-secondary" disabled={!membership.has_payment_proof} onClick={() => downloadProof(membership)}><Download size={15} /> Comprobante</button><button className="button primary-btn" disabled={membership.payment_method === 'WEBPAY' && membership.payment_status !== 'PAID'} onClick={() => openReview(membership, 'APPROVE')}><Check size={15} /> Aprobar</button><button className="button button-danger" onClick={() => openReview(membership, 'REJECT')}><X size={15} /> Rechazar</button></div>
         </article>)}</div> : <div className="empty-state">No hay solicitudes pendientes.</div>}
       </section>
       {reviewed.length > 0 && <section className="surface-panel">
@@ -114,7 +119,7 @@ export function MembershipsPage() {
         <header className="dialog-heading"><div><p className="eyebrow">{decision === 'APPROVE' ? 'ACTIVAR MEMBRESÍA' : 'REVISAR SOLICITUD'}</p><h2 id="membership-review-title">{decision === 'APPROVE' ? 'Confirmar ingreso' : 'Rechazar solicitud'}</h2><p className="page-description">{reviewTarget.athlete_name} · {reviewTarget.plan_name}</p></div><button className="icon-button dialog-close" onClick={() => setReviewTarget(null)} disabled={busy} aria-label="Cerrar"><X size={19} /></button></header>
         <form className="resource-form" onSubmit={submitReview}>
           {decision === 'APPROVE' ? <div className="field-grid">
-            <label className="field-label"><span>Inicio del contrato *</span><input className="control" type="date" required value={values.starts_on} onChange={(event) => setValues({ ...values, starts_on: event.target.value })} /></label>
+            <label className="field-label"><span>Inicio del contrato *</span><input className="control" type="date" required min={reviewTarget.suggested_start_on || today()} value={values.starts_on} onChange={(event) => setValues({ ...values, starts_on: event.target.value })} /></label>
             <label className="field-label"><span>Vencimiento *</span><input className="control" type="date" required min={values.starts_on} value={values.expires_on} onChange={(event) => setValues({ ...values, expires_on: event.target.value })} /></label>
             <label className="field-label field-wide"><span>Nota (opcional)</span><textarea className="control" rows="2" maxLength="500" value={values.note} onChange={(event) => setValues({ ...values, note: event.target.value })} /></label>
           </div> : <label className="field-label"><span>Motivo del rechazo *</span><textarea className="control" required rows="3" maxLength="500" value={values.note} onChange={(event) => setValues({ ...values, note: event.target.value })} /></label>}

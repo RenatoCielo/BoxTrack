@@ -1,12 +1,5 @@
-import hashlib
-import hmac
-import json
 import mimetypes
-import os
-import urllib.error
-import urllib.request
 from datetime import timedelta
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from django.conf import settings
@@ -78,14 +71,8 @@ class StoreCheckoutConfigView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        online_payment_available = all(os.getenv(key) for key in (
-            'MERCADOPAGO_ACCESS_TOKEN',
-            'MERCADOPAGO_WEBHOOK_SECRET',
-            'MERCADOPAGO_NOTIFICATION_URL',
-        ))
         store_settings = StoreSettings.objects.filter(club_id=request.user.club_id).first()
         return Response({
-            'mercado_pago_available': online_payment_available,
             'webpay_simulation_available': settings.DEBUG,
             'bank_transfer_instructions': store_settings.bank_transfer_instructions if store_settings else '',
         })
@@ -114,7 +101,7 @@ def release_order_stock(order):
 def release_expired_checkouts(club_id):
     expired_orders = Order.objects.filter(
         club_id=club_id,
-        payment_method__in=('MERCADO_PAGO', 'WEBPAY'),
+        payment_method='WEBPAY',
         status='PENDING',
         stock_released=False,
         expires_at__lte=timezone.now(),
@@ -149,12 +136,6 @@ class OrderListCreateView(APIView):
             store_settings = StoreSettings.objects.filter(club_id=request.user.club_id).first()
             if not store_settings or not store_settings.bank_transfer_instructions.strip():
                 raise ValidationError({'payment_method': 'El gimnasio aún no ha configurado los datos para transferencia bancaria.'})
-        if payment_method == 'MERCADO_PAGO' and not all(os.getenv(key) for key in (
-            'MERCADOPAGO_ACCESS_TOKEN',
-            'MERCADOPAGO_WEBHOOK_SECRET',
-            'MERCADOPAGO_NOTIFICATION_URL',
-        )):
-            raise StoreUnavailable()
         if payment_method == 'WEBPAY' and not settings.DEBUG:
             raise StoreUnavailable('La simulación Webpay solo está disponible en modo DEBUG.')
 
@@ -188,7 +169,7 @@ class OrderListCreateView(APIView):
                 user=request.user,
                 payment_method=payment_method,
                 notes=request.data.get('notes', '').strip(),
-                expires_at=timezone.now() + timedelta(minutes=30) if payment_method in ('MERCADO_PAGO', 'WEBPAY') else None,
+                expires_at=timezone.now() + timedelta(minutes=30) if payment_method == 'WEBPAY' else None,
             )
             total = 0
             for product in products:
@@ -206,21 +187,6 @@ class OrderListCreateView(APIView):
                 Product.objects.filter(pk=product.pk).update(stock=F('stock') - quantity)
             order.total = total
             order.save(update_fields=['total', 'updated_at'])
-
-        if payment_method == 'MERCADO_PAGO':
-            try:
-                checkout_url, payment_reference = create_mercadopago_preference(order)
-                order.checkout_url = checkout_url
-                order.payment_reference = payment_reference
-                order.save(update_fields=['checkout_url', 'payment_reference', 'updated_at'])
-            except Exception as error:
-                with transaction.atomic():
-                    order.status = 'CANCELLED'
-                    order.save(update_fields=['status', 'updated_at'])
-                    release_order_stock(order)
-                if isinstance(error, StoreUnavailable):
-                    raise
-                raise StoreUnavailable('No se pudo iniciar el pago online. No se realizó el cobro; vuelve a intentarlo.') from error
 
         if payment_method == 'WEBPAY':
             order.payment_reference = f'WEBPAY-SIM-{order.pk}'
@@ -280,8 +246,6 @@ class OrderDetailView(generics.RetrieveUpdateAPIView):
                 order.save(update_fields=['status', 'updated_at'])
                 release_order_stock(order)
         return Response(OrderSerializer(order).data)
-
-
 class WebpaySimulationView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -459,88 +423,3 @@ class OrderPaymentProofReviewView(APIView):
                 action_url='/store',
             )
         return Response(OrderSerializer(order).data)
-
-
-def create_mercadopago_preference(order):
-    token = os.getenv('MERCADOPAGO_ACCESS_TOKEN')
-    frontend_url = os.getenv('FRONTEND_URL', 'http://localhost:5173')
-    notification_url = os.getenv('MERCADOPAGO_NOTIFICATION_URL')
-    if not token or not notification_url or not os.getenv('MERCADOPAGO_WEBHOOK_SECRET'):
-        raise StoreUnavailable('Mercado Pago requiere token, secreto de webhook y URL pública de notificaciones en el .env de la raíz del proyecto.')
-    payload = {
-        'items': [{
-            'title': item.product_name,
-            'quantity': item.quantity,
-            'currency_id': 'CLP',
-            'unit_price': float(item.unit_price),
-        } for item in order.items.all()],
-        'external_reference': str(order.pk),
-        'notification_url': notification_url,
-        'back_urls': {
-            'success': f'{frontend_url}/store?payment=success',
-            'failure': f'{frontend_url}/store?payment=failure',
-            'pending': f'{frontend_url}/store?payment=pending',
-        },
-        'auto_return': 'approved',
-        'expiration_date_from': timezone.now().isoformat(),
-        'expiration_date_to': (timezone.now() + timedelta(minutes=30)).isoformat(),
-        'statement_descriptor': 'BOXTRACK',
-    }
-    request = urllib.request.Request(
-        'https://api.mercadopago.com/checkout/preferences',
-        data=json.dumps(payload).encode('utf-8'),
-        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
-        method='POST',
-    )
-    with urllib.request.urlopen(request, timeout=15) as response:
-        result = json.loads(response.read().decode('utf-8'))
-    return result.get('init_point') or result['sandbox_init_point'], result['id']
-
-
-class MercadoPagoWebhookView(APIView):
-    permission_classes = [permissions.AllowAny]
-    authentication_classes = []
-
-    def post(self, request):
-        secret = os.getenv('MERCADOPAGO_WEBHOOK_SECRET')
-        signature = request.headers.get('x-signature', '')
-        request_id = request.headers.get('x-request-id', '')
-        data_id = str(request.query_params.get('data.id') or request.data.get('data', {}).get('id', '')).lower()
-        signature_parts = dict(part.split('=', 1) for part in signature.split(',') if '=' in part)
-        timestamp = signature_parts.get('ts')
-        received_signature = signature_parts.get('v1')
-        manifest = f'id:{data_id};request-id:{request_id};ts:{timestamp};'
-        expected = hmac.new((secret or '').encode(), manifest.encode(), hashlib.sha256).hexdigest()
-        if not secret or not timestamp or not received_signature or not hmac.compare_digest(expected, received_signature):
-            return Response({'detail': 'Firma de webhook no válida.'}, status=status.HTTP_401_UNAUTHORIZED)
-
-        token = os.getenv('MERCADOPAGO_ACCESS_TOKEN')
-        if not token or not data_id:
-            return Response({'detail': 'Notificación incompleta.'}, status=status.HTTP_400_BAD_REQUEST)
-        payment_request = urllib.request.Request(
-            f'https://api.mercadopago.com/v1/payments/{data_id}',
-            headers={'Authorization': f'Bearer {token}'},
-        )
-        try:
-            with urllib.request.urlopen(payment_request, timeout=15) as response:
-                payment = json.loads(response.read().decode('utf-8'))
-        except (urllib.error.URLError, ValueError):
-            return Response({'detail': 'No se pudo verificar el pago con el proveedor.'}, status=status.HTTP_502_BAD_GATEWAY)
-        if payment.get('status') != 'approved':
-            return Response({'received': True}, status=status.HTTP_200_OK)
-
-        with transaction.atomic():
-            order = get_object_or_404(Order.objects.select_for_update(), pk=payment.get('external_reference'))
-            if order.payment_method != 'MERCADO_PAGO':
-                return Response({'detail': 'Referencia de pedido no válida.'}, status=status.HTTP_400_BAD_REQUEST)
-            try:
-                paid_amount = Decimal(str(payment.get('transaction_amount')))
-            except (InvalidOperation, TypeError):
-                return Response({'detail': 'El importe del pago no es válido.'}, status=status.HTTP_400_BAD_REQUEST)
-            if payment.get('currency_id') != 'CLP' or paid_amount != order.total:
-                return Response({'detail': 'El importe del pago no coincide con el pedido.'}, status=status.HTTP_400_BAD_REQUEST)
-            if order.status == 'PENDING':
-                order.status = 'PAID'
-                order.payment_reference = str(payment.get('id', data_id))
-                order.save(update_fields=['status', 'payment_reference', 'updated_at'])
-        return Response({'received': True}, status=status.HTTP_200_OK)

@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.athletes.models import Athlete
-from apps.clubs.models import PlanMembership
+from apps.clubs.models import Club, PlanMembership
 from apps.common.permissions import ClubRolePermission, scope_to_assigned_athletes, user_role
 from apps.notifications.models import Notification
 from apps.trainings.models import Training, WeeklyTrainingSchedule
@@ -104,10 +104,19 @@ class TrainingListCreateView(generics.ListCreateAPIView):
     permission_classes = [permissions.IsAuthenticated, ClubTrainingPermission]
 
     def list(self, request, *args, **kwargs):
-        if not request.user.is_superuser:
+        if request.user.is_superuser:
+            club_id = request.query_params.get('club_id')
+            if club_id:
+                try:
+                    club_id = int(club_id)
+                except (TypeError, ValueError):
+                    raise ValidationError({'club_id': 'Indica un gimnasio válido.'})
+                get_object_or_404(Club, pk=club_id)
+                ensure_upcoming_weekly_trainings(club_id)
+        else:
             if user_role(request.user) == 'ATHLETE':
                 self.week_start = self._week_start_from_query(request.query_params.get('week_start'))
-                ensure_upcoming_weekly_trainings(request.user.club_id, self.week_start)
+                ensure_upcoming_weekly_trainings(request.user.club_id)
             else:
                 ensure_upcoming_weekly_trainings(request.user.club_id)
         return super().list(request, *args, **kwargs)
@@ -131,7 +140,10 @@ class TrainingListCreateView(generics.ListCreateAPIView):
             reserved_count=Count('reservations', filter=Q(reservations__status='RESERVED'))
         )
         if user.is_superuser:
-            return queryset.all()
+            club_id = self.request.query_params.get('club_id')
+            if club_id:
+                queryset = queryset.filter(club_id=club_id)
+            return queryset.order_by('scheduled_date', 'start_time', 'id')
         queryset = queryset.filter(club_id=user.club_id)
         if user_role(user) == 'ATHLETE':
             athlete = Athlete.objects.filter(user=user, club_id=user.club_id).only('id', 'group_id').first()
@@ -142,7 +154,7 @@ class TrainingListCreateView(generics.ListCreateAPIView):
             today = timezone.localdate()
             membership = PlanMembership.objects.filter(
                 athlete=athlete,
-                status='ACTIVE',
+                status__in=('ACTIVE', 'SCHEDULED'),
                 starts_on__lte=min(today, week_end - timedelta(days=1)),
                 expires_on__gte=max(today, week_start),
             ).first()
@@ -258,7 +270,7 @@ class TrainingReservationListCreateView(APIView):
                     raise PermissionDenied('Esta clase corresponde a otro grupo de preparación.')
                 membership = PlanMembership.objects.select_for_update().filter(
                     athlete=athlete,
-                    status='ACTIVE',
+                    status__in=('ACTIVE', 'SCHEDULED'),
                     starts_on__lte=min(timezone.localdate(), training.scheduled_date),
                     expires_on__gte=max(timezone.localdate(), training.scheduled_date),
                 ).select_related('plan').first()
