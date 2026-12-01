@@ -1,13 +1,6 @@
 import mimetypes
-import hashlib
-import hmac
-import json
 import logging
-import mimetypes
-import os
-import secrets
-import urllib.error
-import urllib.request
+import uuid
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlencode
@@ -30,6 +23,15 @@ from transbank.error.transbank_error import TransbankError
 from transbank.webpay.webpay_plus.transaction import Transaction as WebpayTransaction
 
 from apps.accounts.models import User
+from apps.common.webpay import (
+    WebpayError,
+    commit_webpay_transaction,
+    create_webpay_transaction,
+    is_approved_webpay_response,
+    is_matching_webpay_response,
+    webpay_frontend_redirect,
+    webpay_is_available,
+)
 from apps.common.permissions import user_role
 from apps.notifications.models import Notification
 from apps.store.models import Order, OrderItem, Product, StoreSettings
@@ -115,9 +117,8 @@ class StoreCheckoutConfigView(APIView):
     def get(self, request):
         store_settings = StoreSettings.objects.filter(club_id=request.user.club_id).first()
         return Response({
-            'webpay_simulation_available': settings.DEBUG,
-            'mercado_pago_available': online_payment_available,
-            'webpay_available': webpay_environment_available(),
+            'webpay_available': webpay_is_available(),
+            'webpay_mode': settings.TRANSBANK_WEBPAY_ENV if webpay_is_available() else '',
             'bank_transfer_instructions': store_settings.bank_transfer_instructions if store_settings else '',
         })
 
@@ -153,8 +154,30 @@ def release_expired_checkouts(club_id):
     with transaction.atomic():
         for order in expired_orders.select_for_update():
             order.status = 'CANCELLED'
-            order.save(update_fields=['status', 'updated_at'])
+            order.checkout_token = ''
+            order.checkout_url = ''
+            order.save(update_fields=['status', 'checkout_token', 'checkout_url', 'updated_at'])
             release_order_stock(order)
+
+
+def create_order_webpay_checkout(order):
+    buy_order = f'BT{order.pk}-{uuid.uuid4().hex[:12]}'
+    session_id = f'order-{order.pk}-{uuid.uuid4().hex[:12]}'
+    return_url = (
+        f'{settings.WEBPAY_BACKEND_BASE_URL}'
+        f'{reverse("store-order-webpay-return", kwargs={"pk": order.pk})}'
+    )
+    checkout = create_webpay_transaction(
+        buy_order,
+        session_id,
+        order.total,
+        return_url,
+    )
+    order.payment_reference = buy_order
+    order.checkout_url = checkout['url']
+    order.checkout_token = checkout['token']
+    order.save(update_fields=['payment_reference', 'checkout_url', 'checkout_token', 'updated_at'])
+    return checkout
 
 
 class OrderListCreateView(APIView):
@@ -180,16 +203,8 @@ class OrderListCreateView(APIView):
             store_settings = StoreSettings.objects.filter(club_id=request.user.club_id).first()
             if not store_settings or not store_settings.bank_transfer_instructions.strip():
                 raise ValidationError({'payment_method': 'El gimnasio aún no ha configurado los datos para transferencia bancaria.'})
-        if payment_method == 'WEBPAY' and not settings.DEBUG:
-            raise StoreUnavailable('La simulación Webpay solo está disponible en modo DEBUG.')
-        if payment_method == 'MERCADO_PAGO' and not all(os.getenv(key) for key in (
-            'MERCADOPAGO_ACCESS_TOKEN',
-            'MERCADOPAGO_WEBHOOK_SECRET',
-            'MERCADOPAGO_NOTIFICATION_URL',
-        )):
+        if payment_method == 'WEBPAY' and not webpay_is_available():
             raise StoreUnavailable()
-        if payment_method == 'WEBPAY' and not webpay_environment_available():
-            raise StoreUnavailable('Configura el entorno y las credenciales de Webpay en el archivo .env.')
 
         quantities = {}
         for entry in items_data:
@@ -246,49 +261,17 @@ class OrderListCreateView(APIView):
                 )
                 Product.objects.filter(pk=product.pk).update(stock=F('stock') - quantity)
 
-        if payment_method == 'MERCADO_PAGO':
-            try:
-                checkout_url, payment_reference = create_mercadopago_preference(order)
-                order.checkout_url = checkout_url
-                order.payment_reference = payment_reference
-                order.save(update_fields=['checkout_url', 'payment_reference', 'updated_at'])
-            except Exception as error:
-                with transaction.atomic():
-                    order.status = 'CANCELLED'
-                    order.save(update_fields=['status', 'updated_at'])
-                    release_order_stock(order)
-                if isinstance(error, StoreUnavailable):
-                    raise
-                raise StoreUnavailable('No se pudo iniciar el pago online. No se realizó el cobro; vuelve a intentarlo.') from error
-
-        webpay_data = None
+        checkout = None
         if payment_method == 'WEBPAY':
             try:
-                webpay_data = get_webpay_transaction().create(
-                    f'BT{order.pk}',
-                    order.webpay_session_id,
-                    int(order.total),
-                    request.build_absolute_uri(reverse('webpay-return')),
-                )
-                webpay_token = webpay_data.get('token') if isinstance(webpay_data, dict) else None
-                webpay_url = webpay_data.get('url') if isinstance(webpay_data, dict) else None
-                if (
-                    not isinstance(webpay_token, str)
-                    or not webpay_token.strip()
-                    or not isinstance(webpay_url, str)
-                    or not webpay_url.strip()
-                ):
-                    raise ValueError('Transbank devolvió una respuesta de inicio incompleta.')
-            except (AttributeError, KeyError, RequestException, TransbankError, TypeError, ValueError) as error:
-                logger.exception('No se pudo iniciar Webpay para el pedido %s.', order.pk)
+                checkout = create_order_webpay_checkout(order)
+            except WebpayError as error:
                 with transaction.atomic():
                     order.status = 'CANCELLED'
                     order.save(update_fields=['status', 'updated_at'])
                     release_order_stock(order)
-                raise StoreUnavailable('No se pudo iniciar el pago con Webpay. Inténtalo nuevamente.') from error
-            order.payment_reference = webpay_token.strip()
-            order.checkout_url = webpay_url.strip()
-            order.save(update_fields=['payment_reference', 'checkout_url', 'updated_at'])
+                logger.exception('Could not create Transbank checkout for order %s.', order.pk)
+                raise StoreUnavailable(str(error)) from error
 
         if payment_method == 'BANK_TRANSFER':
             Notification.objects.create(
@@ -301,11 +284,9 @@ class OrderListCreateView(APIView):
             )
 
         response_data = OrderSerializer(order).data
-        if webpay_data:
-            response_data['webpay'] = {
-                'url': webpay_data['url'],
-                'token': webpay_data['token'],
-            }
+        if checkout:
+            response_data['checkout_token'] = checkout['token']
+            response_data['checkout_url'] = checkout['url']
         return Response(response_data, status=status.HTTP_201_CREATED)
 
 
@@ -330,13 +311,24 @@ class OrderDetailView(generics.RetrieveUpdateAPIView):
             new_status = serializer.validated_data.get('status', order.status)
             if order.payment_method == 'BANK_TRANSFER' and new_status in ('PAID', 'READY', 'COMPLETED') and order.proof_status != 'APPROVED':
                 raise ValidationError({'status': 'Primero debes aprobar el comprobante de transferencia.'})
+            if (
+                order.payment_method == 'WEBPAY'
+                and new_status in ('PAID', 'READY', 'COMPLETED')
+                and order.status not in ('PAID', 'READY', 'COMPLETED')
+            ):
+                raise ValidationError({'status': 'Webpay Plus debe confirmar el pago antes de actualizar el pedido.'})
             if order.status in ('PAID', 'READY', 'COMPLETED') and new_status == 'CANCELLED':
                 raise ValidationError({'status': 'Los pedidos pagados deben gestionarse como devolución; el sistema no emite reembolsos automáticamente.'})
             if new_status == 'CANCELLED' and order.status != 'CANCELLED':
                 with transaction.atomic():
                     order.status = 'CANCELLED'
                     order.notes = serializer.validated_data.get('notes', order.notes)
-                    order.save(update_fields=['status', 'notes', 'updated_at'])
+                    update_fields = ['status', 'notes', 'updated_at']
+                    if order.payment_method == 'WEBPAY':
+                        order.checkout_token = ''
+                        order.checkout_url = ''
+                        update_fields.extend(['checkout_token', 'checkout_url'])
+                    order.save(update_fields=update_fields)
                     release_order_stock(order)
             else:
                 serializer.save()
@@ -347,142 +339,95 @@ class OrderDetailView(generics.RetrieveUpdateAPIView):
                 raise PermissionDenied('Solo puedes cancelar un pedido pendiente de pago.')
             with transaction.atomic():
                 order.status = 'CANCELLED'
-                order.save(update_fields=['status', 'updated_at'])
+                update_fields = ['status', 'updated_at']
+                if order.payment_method == 'WEBPAY':
+                    order.checkout_token = ''
+                    order.checkout_url = ''
+                    update_fields.extend(['checkout_token', 'checkout_url'])
+                order.save(update_fields=update_fields)
                 release_order_stock(order)
         return Response(OrderSerializer(order).data)
-class WebpaySimulationView(APIView):
 
 
-class WebpayLaunchView(APIView):
+class OrderWebpayCheckoutView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, pk):
+        if not webpay_is_available():
+            raise StoreUnavailable()
         release_expired_checkouts(request.user.club_id)
-        order = get_object_or_404(Order.objects.filter(user=request.user), pk=pk)
-        if (
-            order.payment_method != 'WEBPAY'
-            or order.status != 'PENDING'
-            or not order.checkout_url
-            or not order.payment_reference
-        ):
-            raise ValidationError({'order': 'Este pedido no está esperando un pago Webpay.'})
-        return Response({'url': order.checkout_url, 'token': order.payment_reference})
+        order = get_object_or_404(
+            Order.objects.filter(
+                club_id=request.user.club_id,
+                user=request.user,
+                payment_method='WEBPAY',
+                status='PENDING',
+                expires_at__gt=timezone.now(),
+            ),
+            pk=pk,
+        )
+        if not order.checkout_token or not order.checkout_url:
+            raise ValidationError({'order': 'Este pedido ya no tiene una sesión de pago activa. Crea un nuevo pedido.'})
+        return Response({
+            'checkout_url': order.checkout_url,
+            'checkout_token': order.checkout_token,
+        })
 
 
-def webpay_result_redirect(order=None, error=False):
-    frontend_url = os.getenv('FRONTEND_URL', 'http://localhost:5173').rstrip('/')
-    query = {'webpay_result': 'error' if error else 'complete'}
-    if order:
-        query['order'] = order.pk
-    return HttpResponseRedirect(f'{frontend_url}/store?{urlencode(query)}')
-
-
-def get_webpay_callback_order(buy_order, session_id):
-    if not buy_order or not session_id or not buy_order.startswith('BT') or not buy_order[2:].isdigit():
-        return None
-    order_id = int(buy_order[2:])
-    order = Order.objects.filter(
-        pk=order_id,
-        payment_method='WEBPAY',
-        webpay_session_id=session_id,
-    ).first()
-    if order and buy_order == f'BT{order.pk}':
-        return order
-    return None
-
-
-def webpay_response_matches_order(order, response):
-    if not isinstance(response, dict):
-        return False
-    try:
-        amount = Decimal(str(response.get('amount')))
-    except (InvalidOperation, TypeError, ValueError):
-        return False
-    return (
-        response.get('buy_order') == f'BT{order.pk}'
-        and response.get('session_id') == order.webpay_session_id
-        and amount == order.total
-    )
-
-
-class WebpayReturnView(APIView):
-    permission_classes = [permissions.AllowAny]
+class OrderWebpayReturnView(APIView):
     authentication_classes = []
+    permission_classes = [permissions.AllowAny]
 
-    def get(self, request):
-        return self.finish_transaction(request)
+    def post(self, request, pk):
+        return self.finish(request, pk)
 
-    def post(self, request):
-        return self.finish_transaction(request)
+    def get(self, request, pk):
+        return self.finish(request, pk)
 
-    def finish_transaction(self, request):
-        value = lambda key: request.data.get(key) or request.query_params.get(key)
-        token = value('token_ws')
-        aborted_token = value('TBK_TOKEN')
-        buy_order = value('TBK_ORDEN_COMPRA')
-        session_id = value('TBK_ID_SESION')
-
-        if token:
-            order = Order.objects.filter(payment_method='WEBPAY', payment_reference=token).first()
-            if not order:
-                logger.warning('Webpay retornó un token que no corresponde a un pedido pendiente.')
-                return webpay_result_redirect(error=True)
-            if order.status != 'PENDING':
-                return webpay_result_redirect(order=order)
-            try:
-                result = get_webpay_transaction().commit(token)
-            except (TransbankError, RequestException, ValueError) as error:
-                logger.exception('No se pudo confirmar con Transbank el pedido %s.', order.pk)
-                return webpay_result_redirect(order=order, error=True)
-            if not webpay_response_matches_order(order, result):
-                logger.error('La confirmación Webpay no coincide con los datos del pedido %s.', order.pk)
-                return webpay_result_redirect(order=order, error=True)
-            return self.finalize_transaction(order, result)
-
-        order = get_webpay_callback_order(buy_order, session_id)
-        if not order:
-            logger.warning('Webpay retornó una sesión que no corresponde a un pedido.')
-            return webpay_result_redirect(error=True)
-        if order.status != 'PENDING':
-            return webpay_result_redirect(order=order)
-
-        if aborted_token:
-            try:
-                result = get_webpay_transaction().status(aborted_token)
-            except (TransbankError, RequestException, ValueError):
-                logger.exception('No se pudo consultar la sesión Webpay abortada del pedido %s.', order.pk)
-                return webpay_result_redirect(order=order, error=True)
-            if not webpay_response_matches_order(order, result):
-                logger.error('El estado Webpay no coincide con los datos del pedido %s.', order.pk)
-                return webpay_result_redirect(order=order, error=True)
-            if result.get('status') not in ('INITIALIZED', 'FAILED', 'REVERSED'):
-                logger.warning('Webpay devolvió estado inesperado al abortar el pedido %s.', order.pk)
-                return webpay_result_redirect(order=order, error=True)
+    def finish(self, request, pk):
+        token = request.data.get('token_ws') or request.query_params.get('token_ws')
+        cancelled_token = request.data.get('TBK_TOKEN') or request.query_params.get('TBK_TOKEN')
+        cancelled_order = request.data.get('TBK_ORDEN_COMPRA') or request.query_params.get('TBK_ORDEN_COMPRA')
 
         with transaction.atomic():
-            order = Order.objects.select_for_update().get(pk=order.pk)
-            if order.status == 'PENDING':
+            order = get_object_or_404(
+                Order.objects.select_for_update().select_related('club', 'user'),
+                pk=pk,
+                payment_method='WEBPAY',
+            )
+            if order.status == 'PAID' and token and token == order.checkout_token:
+                return webpay_frontend_redirect('success', 'order', order.pk)
+            if order.status != 'PENDING':
+                return webpay_frontend_redirect('error', 'order', order.pk)
+
+            if cancelled_token:
+                if cancelled_order != order.payment_reference or cancelled_token != order.checkout_token:
+                    return webpay_frontend_redirect('error', 'order', order.pk)
                 order.status = 'CANCELLED'
-                order.save(update_fields=['status', 'updated_at'])
+                order.checkout_token = ''
+                order.checkout_url = ''
+                order.save(update_fields=['status', 'checkout_token', 'checkout_url', 'updated_at'])
                 release_order_stock(order)
-                Notification.objects.create(
-                    club=order.club,
-                    user=order.user,
-                    title='Pago Webpay no completado',
-                    message=f'El pago Webpay del pedido #{order.pk} no se completó. El stock fue liberado.',
-                    notification_type='ALERT',
-                    action_url='/store',
-                )
-        return webpay_result_redirect(order=order)
+                return webpay_frontend_redirect('cancelled', 'order', order.pk)
 
-    def finalize_transaction(self, order, result):
-        approved = result.get('response_code') == 0 and result.get('status') == 'AUTHORIZED'
-        with transaction.atomic():
-            order = Order.objects.select_for_update().get(pk=order.pk)
-            if order.status != 'PENDING':
-                return webpay_result_redirect(order=order)
+            if not token or token != order.checkout_token:
+                return webpay_frontend_redirect('error', 'order', order.pk)
+            try:
+                response = commit_webpay_transaction(token)
+            except WebpayError:
+                logger.exception('Could not commit Transbank payment for order %s.', order.pk)
+                return webpay_frontend_redirect('error', 'order', order.pk)
+
+            if not is_matching_webpay_response(response, order.payment_reference, order.total):
+                logger.error('Transbank response did not match order %s.', order.pk)
+                return webpay_frontend_redirect('error', 'order', order.pk)
+
+            approved = is_approved_webpay_response(response, order.payment_reference, order.total)
             order.status = 'PAID' if approved else 'CANCELLED'
-            order.save(update_fields=['status', 'updated_at'])
+            if not approved:
+                order.checkout_token = ''
+                order.checkout_url = ''
+            order.save(update_fields=['status', 'checkout_token', 'checkout_url', 'updated_at'])
             if not approved:
                 release_order_stock(order)
             Notification.objects.create(
@@ -490,14 +435,14 @@ class WebpayReturnView(APIView):
                 user=order.user,
                 title='Pago Webpay aprobado' if approved else 'Pago Webpay rechazado',
                 message=(
-                    f'El pago Webpay del pedido #{order.pk} fue aprobado.'
+                    f'Transbank confirmó el pago del pedido #{order.pk}.'
                     if approved else
-                    f'El pago Webpay del pedido #{order.pk} fue rechazado. El stock fue liberado.'
+                    f'Transbank rechazó el pago del pedido #{order.pk}. El stock fue liberado.'
                 ),
                 notification_type='ALERT',
                 action_url='/store',
             )
-        return webpay_result_redirect(order=order)
+        return webpay_frontend_redirect('success' if approved else 'rejected', 'order', order.pk)
 
 
 class OrderPaymentProofUploadView(APIView):

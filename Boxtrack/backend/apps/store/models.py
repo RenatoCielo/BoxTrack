@@ -74,9 +74,7 @@ class Order(SpanishSchemaModel):
         ('CANCELLED', 'Cancelada'),
     ]
     PAYMENT_METHOD_CHOICES = [
-        ('WEBPAY', 'Webpay (simulación)'),
-        ('MERCADO_PAGO', 'Mercado Pago'),
-        ('WEBPAY', 'Webpay'),
+        ('WEBPAY', 'Webpay Plus'),
         ('BANK_TRANSFER', 'Transferencia'),
         ('RESERVE', 'Reserva para retiro'),
     ]
@@ -94,6 +92,7 @@ class Order(SpanishSchemaModel):
     payment_reference = models.CharField(max_length=120, blank=True)
     webpay_session_id = models.CharField(max_length=61, blank=True)
     checkout_url = models.URLField(blank=True)
+    checkout_token = models.CharField(max_length=120, blank=True)
     payment_proof = models.FileField(storage=private_payment_proof_storage, upload_to=payment_proof_upload_path, blank=True, null=True)
     proof_status = models.CharField(max_length=16, choices=PROOF_STATUS_CHOICES, default='NOT_SUBMITTED')
     proof_review_note = models.CharField(max_length=500, blank=True)

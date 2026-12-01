@@ -115,7 +115,7 @@ class PlanMembership(SpanishSchemaModel):
     ]
     PAYMENT_METHOD_CHOICES = [
         ('BANK_TRANSFER', 'Transferencia bancaria'),
-        ('WEBPAY', 'Webpay (simulación)'),
+        ('WEBPAY', 'Webpay Plus'),
     ]
     PAYMENT_STATUS_CHOICES = [
         ('PENDING', 'Pendiente'),
@@ -131,6 +131,9 @@ class PlanMembership(SpanishSchemaModel):
     payment_method = models.CharField(max_length=20, choices=PAYMENT_METHOD_CHOICES, default='BANK_TRANSFER')
     payment_status = models.CharField(max_length=16, choices=PAYMENT_STATUS_CHOICES, default='PENDING')
     payment_reference = models.CharField(max_length=120, blank=True, default='')
+    checkout_url = models.URLField(blank=True, default='')
+    checkout_token = models.CharField(max_length=120, blank=True, default='')
+    checkout_expires_at = models.DateTimeField(null=True, blank=True)
     payment_proof = models.FileField(
         storage=private_membership_proof_storage,
         upload_to=membership_proof_upload_path,

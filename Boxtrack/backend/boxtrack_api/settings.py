@@ -155,3 +155,12 @@ SPECTACULAR_SETTINGS = {
     'VERSION': '1.0.0',
     'SERVE_INCLUDE_SCHEMA': False,
 }
+
+TRANSBANK_WEBPAY_ENV = os.getenv('TRANSBANK_WEBPAY_ENV', 'integration').lower()
+TRANSBANK_COMMERCE_CODE = os.getenv('TRANSBANK_COMMERCE_CODE', '').strip()
+TRANSBANK_API_KEY = os.getenv('TRANSBANK_API_KEY', '').strip()
+WEBPAY_BACKEND_BASE_URL = os.getenv('WEBPAY_BACKEND_BASE_URL', 'http://localhost:8000').rstrip('/')
+WEBPAY_FRONTEND_RETURN_URL = os.getenv(
+    'WEBPAY_FRONTEND_RETURN_URL',
+    'http://localhost:5173/store',
+).strip()

@@ -19,6 +19,13 @@ from apps.store.models import Order, Product, StoreSettings
 class StoreTests(APITestCase):
     def setUp(self):
         self.client = APIClient()
+        webpay_settings = override_settings(
+            TRANSBANK_WEBPAY_ENV='integration',
+            TRANSBANK_COMMERCE_CODE='597055555532',
+            TRANSBANK_API_KEY='integration-test-key',
+        )
+        webpay_settings.enable()
+        self.addCleanup(webpay_settings.disable)
         self.club = Club.objects.create(name='Club Tienda', email='store@test.com')
         self.other_club = Club.objects.create(name='Otro Club', email='other-store@test.com')
         admin_role = Role.objects.create(name='ADMIN', description='Administrador')
@@ -150,162 +157,128 @@ class StoreTests(APITestCase):
 
     def create_webpay_order(self):
         self.client.force_authenticate(user=self.athlete)
-        with patch('apps.store.views.get_webpay_transaction') as get_transaction:
-            get_transaction.return_value.create.return_value = {
-                'token': 'webpay-test-token',
-                'url': 'https://webpay3gint.transbank.cl/webpayserver/initTransaction',
-            }
+        with patch(
+            'apps.store.views.create_webpay_transaction',
+            return_value={'token': 'transbank-token', 'url': 'https://webpay.example/checkout'},
+        ):
             response = self.client.post(reverse('store-orders'), {
                 'payment_method': 'WEBPAY',
-                'items': [{'product': self.product.pk, 'quantity': 2}],
+                'items': [{'product': self.product.pk, 'quantity': 1}],
             }, format='json')
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         return response.data
 
-    def test_webpay_checkout_creates_provider_transaction_and_keeps_token_private(self):
+    def test_webpay_checkout_creates_transbank_transaction(self):
         self.client.force_authenticate(user=self.athlete)
-        with patch('apps.store.views.get_webpay_transaction') as get_transaction:
-            get_transaction.return_value.create.return_value = {
-                'token': 'webpay-test-token',
-                'url': 'https://webpay3gint.transbank.cl/webpayserver/initTransaction',
-            }
+        config = self.client.get(reverse('store-checkout-config'))
+        with patch(
+            'apps.store.views.create_webpay_transaction',
+            return_value={'token': 'transbank-token', 'url': 'https://webpay.example/checkout'},
+        ) as create_checkout:
             response = self.client.post(reverse('store-orders'), {
                 'payment_method': 'WEBPAY',
                 'items': [{'product': self.product.pk, 'quantity': 1}],
             }, format='json')
 
+        self.assertTrue(config.data['webpay_available'])
+        self.assertEqual(config.data['webpay_mode'], 'integration')
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         self.assertEqual(response.data['payment_method'], 'WEBPAY')
         self.assertEqual(response.data['status'], 'PENDING')
-        self.assertEqual(response.data['payment_reference'], '')
-        self.assertEqual(response.data['webpay']['token'], 'webpay-test-token')
-        self.assertEqual(response.data['checkout_url'], 'https://webpay3gint.transbank.cl/webpayserver/initTransaction')
-        get_transaction.return_value.create.assert_called_once()
-        self.assertEqual(get_transaction.return_value.create.call_args.args[0], f'BT{response.data["id"]}')
-        self.assertEqual(get_transaction.return_value.create.call_args.args[2], 45000)
-        order = Order.objects.get(pk=response.data['id'])
-        self.assertEqual(order.payment_reference, 'webpay-test-token')
-        self.assertTrue(order.webpay_session_id)
+        self.assertEqual(response.data['checkout_token'], 'transbank-token')
+        self.assertEqual(response.data['checkout_url'], 'https://webpay.example/checkout')
+        self.assertTrue(response.data['payment_reference'].startswith('BT'))
+        create_checkout.assert_called_once()
         self.product.refresh_from_db()
         self.assertEqual(self.product.stock, 3)
 
-    def test_webpay_pending_order_can_resume_provider_redirect(self):
+    def test_transbank_return_commits_and_marks_order_paid(self):
         order = self.create_webpay_order()
-        response = self.client.post(reverse('store-order-webpay-launch', kwargs={'pk': order['id']}))
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data['token'], 'webpay-test-token')
-        self.assertEqual(response.data['url'], 'https://webpay3gint.transbank.cl/webpayserver/initTransaction')
-
-    def test_webpay_approved_callback_commits_and_notifies_user(self):
-        order = self.create_webpay_order()
-        stored_order = Order.objects.get(pk=order['id'])
-        provider_result = {
-            'response_code': 0,
+        with patch('apps.store.views.commit_webpay_transaction', return_value={
             'status': 'AUTHORIZED',
-            'amount': 90000,
-            'buy_order': f'BT{stored_order.pk}',
-            'session_id': stored_order.webpay_session_id,
-        }
-        with patch('apps.store.views.get_webpay_transaction') as get_transaction:
-            get_transaction.return_value.commit.return_value = provider_result
-            response = self.client.get(reverse('webpay-return'), {'token_ws': stored_order.payment_reference})
+            'response_code': 0,
+            'buy_order': order['payment_reference'],
+            'amount': '45000.00',
+        }) as commit:
+            response = self.client.post(
+                reverse('store-order-webpay-return', kwargs={'pk': order['id']}),
+                {'token_ws': order['checkout_token']},
+                format='json',
+            )
 
-        self.assertEqual(response.status_code, 302)
-        stored_order.refresh_from_db()
-        self.assertEqual(stored_order.status, 'PAID')
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        self.assertIn('webpay_result=success', response['Location'])
+        self.assertEqual(commit.call_args.args[0], order['checkout_token'])
+        paid_order = Order.objects.get(pk=order['id'])
+        self.assertEqual(paid_order.status, 'PAID')
         self.assertTrue(Notification.objects.filter(user=self.athlete, title='Pago Webpay aprobado').exists())
 
-    def test_webpay_rejected_callback_releases_reserved_stock(self):
+    def test_transbank_cancel_return_releases_reserved_stock(self):
         order = self.create_webpay_order()
-        stored_order = Order.objects.get(pk=order['id'])
-        provider_result = {
-            'response_code': 5,
+        response = self.client.post(
+            reverse('store-order-webpay-return', kwargs={'pk': order['id']}),
+            {
+                'TBK_TOKEN': order['checkout_token'],
+                'TBK_ORDEN_COMPRA': order['payment_reference'],
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        self.assertIn('webpay_result=cancelled', response['Location'])
+        self.assertEqual(Order.objects.get(pk=order['id']).status, 'CANCELLED')
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 4)
+
+    def test_transbank_decline_releases_reserved_stock(self):
+        order = self.create_webpay_order()
+        with patch('apps.store.views.commit_webpay_transaction', return_value={
             'status': 'FAILED',
-            'amount': 90000,
-            'buy_order': f'BT{stored_order.pk}',
-            'session_id': stored_order.webpay_session_id,
-        }
-        with patch('apps.store.views.get_webpay_transaction') as get_transaction:
-            get_transaction.return_value.commit.return_value = provider_result
-            response = self.client.get(reverse('webpay-return'), {'token_ws': stored_order.payment_reference})
-
-        self.assertEqual(response.status_code, 302)
-        stored_order.refresh_from_db()
-        self.assertEqual(stored_order.status, 'CANCELLED')
-        self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 4)
-
-    def test_webpay_abort_callback_checks_provider_status_before_releasing_stock(self):
-        order = self.create_webpay_order()
-        stored_order = Order.objects.get(pk=order['id'])
-        provider_result = {
-            'response_code': 0,
-            'status': 'INITIALIZED',
-            'amount': 90000,
-            'buy_order': f'BT{stored_order.pk}',
-            'session_id': stored_order.webpay_session_id,
-        }
-        with patch('apps.store.views.get_webpay_transaction') as get_transaction:
-            get_transaction.return_value.status.return_value = provider_result
-            response = self.client.get(reverse('webpay-return'), {
-                'TBK_TOKEN': stored_order.payment_reference,
-                'TBK_ORDEN_COMPRA': f'BT{stored_order.pk}',
-                'TBK_ID_SESION': stored_order.webpay_session_id,
-            })
-
-        self.assertEqual(response.status_code, 302)
-        get_transaction.return_value.status.assert_called_once_with(stored_order.payment_reference)
-        stored_order.refresh_from_db()
-        self.assertEqual(stored_order.status, 'CANCELLED')
-        self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 4)
-
-    def test_webpay_timeout_callback_releases_reserved_stock(self):
-        order = self.create_webpay_order()
-        stored_order = Order.objects.get(pk=order['id'])
-        response = self.client.get(reverse('webpay-return'), {
-            'TBK_ORDEN_COMPRA': f'BT{stored_order.pk}',
-            'TBK_ID_SESION': stored_order.webpay_session_id,
-        })
-
-        self.assertEqual(response.status_code, 302)
-        stored_order.refresh_from_db()
-        self.assertEqual(stored_order.status, 'CANCELLED')
-        self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 4)
-
-    def test_webpay_integration_credentials_are_available_by_default(self):
-        with patch.dict(os.environ, {
-            'TRANSBANK_ENVIRONMENT': 'INTEGRATION',
-            'TRANSBANK_COMMERCE_CODE': '',
-            'TRANSBANK_API_KEY_SECRET': '',
+            'response_code': 5,
+            'buy_order': order['payment_reference'],
+            'amount': '45000.00',
         }):
-            self.client.force_authenticate(user=self.athlete)
-            config = self.client.get(reverse('store-checkout-config'))
+            response = self.client.post(
+                reverse('store-order-webpay-return', kwargs={'pk': order['id']}),
+                {'token_ws': order['checkout_token']},
+                format='json',
+            )
 
-        self.assertTrue(config.data['webpay_available'])
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        self.assertIn('webpay_result=rejected', response['Location'])
+        self.assertEqual(Order.objects.get(pk=order['id']).status, 'CANCELLED')
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 4)
 
-    def test_webpay_production_requires_commerce_credentials(self):
-        with patch.dict(os.environ, {
-            'TRANSBANK_ENVIRONMENT': 'PRODUCTION',
-            'TRANSBANK_COMMERCE_CODE': '',
-            'TRANSBANK_API_KEY_SECRET': '',
-        }):
-            self.client.force_authenticate(user=self.athlete)
-            config = self.client.get(reverse('store-checkout-config'))
+    def test_admin_cannot_mark_webpay_order_paid_without_transbank_confirmation(self):
+        order = self.create_webpay_order()
+        self.client.force_authenticate(user=self.admin)
 
-        self.assertFalse(config.data['webpay_available'])
+        response = self.client.patch(
+            reverse('store-order-detail', kwargs={'pk': order['id']}),
+            {'status': 'PAID'},
+            format='json',
+        )
 
-    def test_webpay_provider_error_cancels_order_and_releases_stock(self):
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(Order.objects.get(pk=order['id']).status, 'PENDING')
+
+    def test_production_webpay_requires_credentials(self):
         self.client.force_authenticate(user=self.athlete)
-        with patch('apps.store.views.get_webpay_transaction') as get_transaction:
-            get_transaction.return_value.create.side_effect = TransbankError('provider unavailable')
+        with override_settings(
+            TRANSBANK_WEBPAY_ENV='production',
+            TRANSBANK_COMMERCE_CODE='',
+            TRANSBANK_API_KEY='',
+            WEBPAY_BACKEND_BASE_URL='https://backend.example',
+            WEBPAY_FRONTEND_RETURN_URL='https://frontend.example/store',
+        ):
+            config = self.client.get(reverse('store-checkout-config'))
             response = self.client.post(reverse('store-orders'), {
                 'payment_method': 'WEBPAY',
                 'items': [{'product': self.product.pk, 'quantity': 1}],
             }, format='json')
 
+        self.assertFalse(config.data['webpay_available'])
         self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
         order = Order.objects.get()
         self.assertEqual(order.status, 'CANCELLED')
