@@ -1,15 +1,14 @@
-import os
 from decimal import Decimal
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.conf import settings
 from django.urls import reverse
 from django.utils import timezone
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
-from transbank.error.transbank_error import TransbankError
-
 from apps.accounts.models import Role, User
 from apps.clubs.models import Club
 from apps.notifications.models import Notification
@@ -187,17 +186,19 @@ class StoreTests(APITestCase):
         self.assertEqual(response.data['status'], 'PENDING')
         self.assertEqual(response.data['checkout_token'], 'transbank-token')
         self.assertEqual(response.data['checkout_url'], 'https://webpay.example/checkout')
-        self.assertTrue(response.data['payment_reference'].startswith('BT'))
+        self.assertEqual(response.data['payment_reference'], '')
+        self.assertTrue(Order.objects.get(pk=response.data['id']).payment_reference.startswith('BT'))
         create_checkout.assert_called_once()
         self.product.refresh_from_db()
         self.assertEqual(self.product.stock, 3)
 
     def test_transbank_return_commits_and_marks_order_paid(self):
         order = self.create_webpay_order()
+        stored_order = Order.objects.get(pk=order['id'])
         with patch('apps.store.views.commit_webpay_transaction', return_value={
             'status': 'AUTHORIZED',
             'response_code': 0,
-            'buy_order': order['payment_reference'],
+            'buy_order': stored_order.payment_reference,
             'amount': '45000.00',
         }) as commit:
             response = self.client.post(
@@ -215,11 +216,12 @@ class StoreTests(APITestCase):
 
     def test_transbank_cancel_return_releases_reserved_stock(self):
         order = self.create_webpay_order()
+        stored_order = Order.objects.get(pk=order['id'])
         response = self.client.post(
             reverse('store-order-webpay-return', kwargs={'pk': order['id']}),
             {
                 'TBK_TOKEN': order['checkout_token'],
-                'TBK_ORDEN_COMPRA': order['payment_reference'],
+                'TBK_ORDEN_COMPRA': stored_order.payment_reference,
             },
             format='json',
         )
@@ -232,10 +234,11 @@ class StoreTests(APITestCase):
 
     def test_transbank_decline_releases_reserved_stock(self):
         order = self.create_webpay_order()
+        stored_order = Order.objects.get(pk=order['id'])
         with patch('apps.store.views.commit_webpay_transaction', return_value={
             'status': 'FAILED',
             'response_code': 5,
-            'buy_order': order['payment_reference'],
+            'buy_order': stored_order.payment_reference,
             'amount': '45000.00',
         }):
             response = self.client.post(
@@ -280,15 +283,14 @@ class StoreTests(APITestCase):
 
         self.assertFalse(config.data['webpay_available'])
         self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
-        order = Order.objects.get()
-        self.assertEqual(order.status, 'CANCELLED')
+        self.assertFalse(Order.objects.exists())
         self.product.refresh_from_db()
         self.assertEqual(self.product.stock, 4)
 
     def test_webpay_malformed_create_response_cancels_order_and_releases_stock(self):
         self.client.force_authenticate(user=self.athlete)
-        with patch('apps.store.views.get_webpay_transaction') as get_transaction:
-            get_transaction.return_value.create.return_value = {
+        with patch('apps.common.webpay._transaction') as transaction:
+            transaction.return_value.create.return_value = {
                 'token': 123,
                 'url': 'https://webpay3gint.transbank.cl/webpayserver/initTransaction',
             }

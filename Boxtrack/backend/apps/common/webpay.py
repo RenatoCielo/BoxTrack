@@ -67,9 +67,14 @@ def create_webpay_transaction(buy_order, session_id, amount, return_url):
 
     token = response.get('token')
     url = response.get('url')
-    if not token or not url:
+    if (
+        not isinstance(token, str)
+        or not token.strip()
+        or not isinstance(url, str)
+        or not url.strip()
+    ):
         raise WebpayError('Transbank devolvió una respuesta de checkout incompleta.')
-    return {'token': token, 'url': url}
+    return {'token': token.strip(), 'url': url.strip()}
 
 
 def commit_webpay_transaction(token):

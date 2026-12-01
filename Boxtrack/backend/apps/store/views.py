@@ -1,10 +1,13 @@
 import mimetypes
 import logging
+import secrets
 import uuid
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlencode
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import F
 from django.http import FileResponse, HttpResponseRedirect
@@ -246,7 +249,6 @@ class OrderListCreateView(APIView):
                 expires_at=timezone.now() + timedelta(minutes=30) if payment_method == 'WEBPAY' else None,
                 total=total,
                 webpay_session_id=webpay_session_id,
-                expires_at=timezone.now() + timedelta(minutes=30) if payment_method in ('MERCADO_PAGO', 'WEBPAY') else None,
             )
             for product in products:
                 quantity = quantities[product.pk]

@@ -24,6 +24,4 @@ urlpatterns = [
     path('orders/<int:pk>/proof/', OrderPaymentProofUploadView.as_view(), name='store-order-proof-upload'),
     path('orders/<int:pk>/proof/file/', OrderPaymentProofDownloadView.as_view(), name='store-order-proof-download'),
     path('orders/<int:pk>/proof/review/', OrderPaymentProofReviewView.as_view(), name='store-order-proof-review'),
-    path('payments/mercadopago/webhook/', MercadoPagoWebhookView.as_view(), name='mercadopago-webhook'),
-    path('payments/webpay/return/', WebpayReturnView.as_view(), name='webpay-return'),
 ]
