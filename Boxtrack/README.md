@@ -123,9 +123,11 @@ En desarrollo local, DB Browser puede abrir `backend/db.sqlite3`. Ejecuta `pytho
 
 ## Tienda del gimnasio
 
-El administrador agrega productos desde **Tienda**, incluyendo precio y stock. Los usuarios autenticados pueden armar un carrito y crear pedidos; el stock se reserva al confirmar, y se libera al cancelar o al vencer una simulación Webpay.
+El administrador agrega productos desde **Tienda**, incluyendo precio y stock. Los usuarios autenticados pueden armar un carrito y crear pedidos; el stock se reserva al confirmar, y se libera al cancelar o vencer el checkout Webpay.
 
-Transferencia y pago presencial quedan como pedidos pendientes para confirmación del gimnasio. Webpay solo está disponible como simulación en modo DEBUG; no se realizan cobros reales.
+Los pedidos y planes pueden pagarse con Webpay Plus: el backend crea la transacción con el SDK oficial de Transbank, redirige al checkout alojado de Transbank y confirma el resultado en el retorno del servidor. En modo `integration` se habilita por defecto la cuenta pública de pruebas de Transbank, que abre su portal de pago de prueba y no genera cargos reales. Para cobrar, configura `TRANSBANK_WEBPAY_ENV=production`, `TRANSBANK_COMMERCE_CODE` y `TRANSBANK_API_KEY` con las credenciales productivas entregadas por Transbank. `WEBPAY_BACKEND_BASE_URL` y `WEBPAY_FRONTEND_RETURN_URL` deben ser URLs HTTPS públicas en producción.
+
+Transferencias y pagos presenciales siguen disponibles como pedidos pendientes para confirmación del gimnasio. El pago Webpay confirmado de un plan debe ser aprobado además por el gimnasio antes de activar la membresía.
 
 Webpay Plus usa el SDK oficial `transbank-sdk`. En `INTEGRATION` utiliza las credenciales de prueba incluidas por Transbank, por lo que no requiere una API key propia; el comprador ingresa su tarjeta directamente en el sitio de Webpay. Prueba aprobación con Visa `4051 8856 0044 6623`, CVV `123`, y rechazo con Mastercard `5186 0595 5959 0568`, CVV `123` (cualquier vencimiento). Para producción, establece `TRANSBANK_ENVIRONMENT=PRODUCTION`, `TRANSBANK_COMMERCE_CODE` y `TRANSBANK_API_KEY_SECRET` en `.env`; nunca publiques la llave secreta. El retorno del navegador confirma la transacción con Transbank antes de actualizar el pedido.
 
@@ -135,7 +137,7 @@ Los perfiles marcados como competidores aparecen en **Boxeadores competidores**,
 
 ## Directorio público y planes
 
-La portada pública del frontend muestra los gimnasios que un administrador haya publicado desde **Configuración**. Sus páginas `/gimnasios/<id>` muestran los datos de contacto, horarios de entrenamiento y planes activos. Los visitantes pueden solicitar un plan con comprobante de transferencia, y el deportista puede pagar o renovar desde **Tienda > Planes**. Las transferencias requieren comprobante y aprobación manual; Webpay está disponible solo como simulación en modo DEBUG y no procesa cobros reales. La renovación aprobada mientras un plan sigue vigente queda programada para comenzar al día siguiente de su vencimiento. El deportista puede cancelar al fin del período pagado y conserva acceso hasta esa fecha. El ADMIN gestiona los planes desde **Planes del gimnasio** y puede desactivarlos sin eliminarlos.
+La portada pública del frontend muestra los gimnasios que un administrador haya publicado desde **Configuración**. Sus páginas `/gimnasios/<id>` muestran los datos de contacto, horarios de entrenamiento y planes activos. Los visitantes pueden solicitar un plan con comprobante de transferencia, y el deportista puede pagar o renovar desde **Tienda > Planes**. Las transferencias requieren comprobante y aprobación manual; Webpay Plus redirige al checkout seguro de Transbank y requiere credenciales configuradas. La renovación aprobada mientras un plan sigue vigente queda programada para comenzar al día siguiente de su vencimiento. El deportista puede cancelar al fin del período pagado y conserva acceso hasta esa fecha. El ADMIN gestiona los planes desde **Planes del gimnasio** y puede desactivarlos sin eliminarlos.
 
 La API pública de solo lectura está en `GET /api/public/clubs/` y `GET /api/public/clubs/<id>/`. La administración autenticada usa `/api/clubs/plans/` y `/api/clubs/publication/`. Para crear las tablas y columnas, ejecuta `python manage.py migrate` desde `backend`.
 

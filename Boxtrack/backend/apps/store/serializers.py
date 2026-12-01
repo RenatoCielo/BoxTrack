@@ -54,7 +54,7 @@ class OrderSerializer(serializers.ModelSerializer):
         model = Order
         fields = [
             'id', 'club', 'user', 'buyer_name', 'status', 'payment_method',
-            'payment_reference', 'has_payment_proof', 'payment_proof_file_name', 'proof_status',
+            'payment_reference', 'checkout_url', 'has_payment_proof', 'payment_proof_file_name', 'proof_status',
             'proof_review_note', 'proof_reviewed_at', 'notes',
             'total', 'items', 'created_at', 'updated_at'
         ]

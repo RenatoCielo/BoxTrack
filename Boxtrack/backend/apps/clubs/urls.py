@@ -14,7 +14,7 @@ from apps.clubs.plan_views import (
 from apps.clubs.membership_views import (
     AthleteMembershipRequestView, AthleteMembershipView, ClubMembershipListView,
     CurrentMembershipView, MembershipCancelView, MembershipProofDownloadView,
-    MembershipReviewView, MembershipWebpaySimulationView,
+    MembershipReviewView, MembershipWebpayCheckoutView, MembershipWebpayReturnView,
 )
 
 urlpatterns = [
@@ -25,7 +25,8 @@ urlpatterns = [
     path('memberships/mine/', AthleteMembershipView.as_view(), name='athlete-membership'),
     path('memberships/request/', AthleteMembershipRequestView.as_view(), name='athlete-membership-request'),
     path('memberships/cancel/', MembershipCancelView.as_view(), name='athlete-membership-cancel'),
-    path('memberships/<int:pk>/webpay-simulation/', MembershipWebpaySimulationView.as_view(), name='membership-webpay-simulation'),
+    path('memberships/<int:pk>/webpay/checkout/', MembershipWebpayCheckoutView.as_view(), name='membership-webpay-checkout'),
+    path('memberships/<int:pk>/webpay/return/', MembershipWebpayReturnView.as_view(), name='membership-webpay-return'),
     path('memberships/<int:pk>/review/', MembershipReviewView.as_view(), name='membership-review'),
     path('memberships/<int:pk>/proof/', MembershipProofDownloadView.as_view(), name='membership-proof'),
     path('plans/', PlanListCreateView.as_view(), name='club-plans'),

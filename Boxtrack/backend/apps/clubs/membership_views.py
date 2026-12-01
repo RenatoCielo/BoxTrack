@@ -1,5 +1,7 @@
 import mimetypes
+import logging
 import re
+import uuid
 from pathlib import Path
 from datetime import date, timedelta
 
@@ -9,9 +11,10 @@ from django.conf import settings
 from django.db import transaction
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
+from django.urls import reverse
 from django.utils import timezone
 from rest_framework import generics, permissions, serializers, status
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -19,10 +22,27 @@ from rest_framework.views import APIView
 from apps.accounts.models import Role, User
 from apps.athletes.models import Athlete
 from apps.clubs.models import Club, Plan, PlanMembership
+from apps.common.webpay import (
+    WebpayError,
+    commit_webpay_transaction,
+    create_webpay_transaction,
+    is_approved_webpay_response,
+    is_matching_webpay_response,
+    webpay_frontend_redirect,
+    webpay_is_available,
+)
 from apps.common.permissions import user_role
 from apps.notifications.models import Notification
 from apps.store.models import StoreSettings
 from apps.trainings.quotas import weekly_quota_stats
+
+logger = logging.getLogger(__name__)
+
+
+class MembershipWebpayUnavailable(APIException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    default_detail = 'Webpay Plus no está configurado. Contacta al administrador del gimnasio.'
+    default_code = 'payment_provider_unavailable'
 
 
 def validate_membership_proof(proof):
@@ -143,7 +163,7 @@ class MembershipSignupSerializer(serializers.Serializer):
                 message=(
                     f'{user.get_full_name() or user.username} solicitó {plan.name} con transferencia.'
                     if membership.payment_method == 'BANK_TRANSFER'
-                    else f'{user.get_full_name() or user.username} inició el pago de prueba Webpay para {plan.name}.'
+                    else f'{user.get_full_name() or user.username} inició un pago Webpay Plus para {plan.name}.'
                 ),
                 notification_type='ALERT',
                 action_url='/memberships',
@@ -274,8 +294,8 @@ class AthleteMembershipRequestSerializer(serializers.Serializer):
             ).first()
             if not instructions or not instructions.strip():
                 raise serializers.ValidationError({'detail': 'El gimnasio aún no ha configurado las instrucciones para transferencias.'})
-        elif not settings.DEBUG:
-            raise serializers.ValidationError({'payment_method': 'Webpay está disponible solo como simulación en modo DEBUG.'})
+        elif not webpay_is_available():
+            raise MembershipWebpayUnavailable()
         attrs['athlete'] = athlete
         return attrs
 
@@ -309,7 +329,7 @@ class AthleteMembershipRequestSerializer(serializers.Serializer):
                 message=(
                     f'{user.get_full_name() or user.username} envió un comprobante de transferencia para {plan.name}.'
                     if membership.payment_method == 'BANK_TRANSFER'
-                    else f'{user.get_full_name() or user.username} solicitó un pago de prueba Webpay para {plan.name}.'
+                    else f'{user.get_full_name() or user.username} solicitó un pago Webpay Plus para {plan.name}.'
                 ),
                 notification_type='ALERT',
                 action_url='/memberships',
@@ -325,17 +345,27 @@ class AthleteMembershipRequestView(generics.CreateAPIView):
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        membership = serializer.save()
+        with transaction.atomic():
+            membership = serializer.save()
+            checkout = None
+            if membership.payment_method == 'WEBPAY':
+                try:
+                    checkout = create_membership_webpay_checkout(membership)
+                except WebpayError as error:
+                    logger.exception('Could not create Transbank checkout for membership %s.', membership.pk)
+                    raise MembershipWebpayUnavailable(str(error)) from error
         return Response({
             'detail': (
                 'Solicitud enviada. El gimnasio revisará el comprobante y aprobará tu plan.'
                 if membership.payment_method == 'BANK_TRANSFER'
-                else 'Solicitud de pago de prueba creada. Completa la simulación Webpay y espera la aprobación del gimnasio.'
+                else 'Solicitud creada. Completa el pago en la página segura de Transbank y espera la aprobación del gimnasio.'
             ),
             'id': membership.pk,
             'status': membership.status,
             'plan_name': membership.plan.name,
             'price_at_signup': membership.price_at_signup,
+            'checkout_url': checkout['url'] if checkout else '',
+            'checkout_token': checkout['token'] if checkout else '',
         }, status=status.HTTP_201_CREATED)
 
 
@@ -442,7 +472,7 @@ class MembershipReviewView(APIView):
                 starts_on = date_serializer.validated_data['starts_on']
                 membership.expires_on = date_serializer.validated_data['expires_on']
                 if membership.payment_method == 'WEBPAY' and membership.payment_status != 'PAID':
-                    raise ValidationError({'payment_status': 'Aprueba el pago Webpay de prueba antes de activar el plan.'})
+                    raise ValidationError({'payment_status': 'El pago Webpay Plus debe estar confirmado antes de activar el plan.'})
                 current = PlanMembership.objects.select_for_update().filter(
                     user=membership.user,
                     status='ACTIVE',
@@ -525,16 +555,40 @@ class MembershipCancelView(APIView):
         return Response(MembershipSerializer(membership).data)
 
 
-class MembershipWebpaySimulationView(APIView):
+def create_membership_webpay_checkout(membership):
+    buy_order = f'MEM{membership.pk}-{uuid.uuid4().hex[:12]}'
+    session_id = f'membership-{membership.pk}-{uuid.uuid4().hex[:12]}'
+    return_url = (
+        f'{settings.WEBPAY_BACKEND_BASE_URL}'
+        f'{reverse("membership-webpay-return", kwargs={"pk": membership.pk})}'
+    )
+    checkout = create_webpay_transaction(
+        buy_order,
+        session_id,
+        membership.price_at_signup,
+        return_url,
+    )
+    membership.payment_reference = buy_order
+    membership.checkout_url = checkout['url']
+    membership.checkout_token = checkout['token']
+    membership.checkout_expires_at = timezone.now() + timedelta(minutes=30)
+    membership.payment_status = 'PENDING'
+    membership.save(update_fields=[
+        'payment_reference', 'checkout_url', 'checkout_token',
+        'checkout_expires_at', 'payment_status', 'updated_at',
+    ])
+    return checkout
+
+
+class MembershipWebpayCheckoutView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, pk):
-        if not settings.DEBUG:
-            raise ValidationError({'payment_method': 'La simulación Webpay solo está disponible en modo DEBUG.'})
         if user_role(request.user) != 'ATHLETE':
             raise PermissionDenied('Solo el deportista titular puede realizar este pago.')
-        if set(request.data) != {'decision'} or request.data.get('decision') not in ('APPROVE', 'REJECT'):
-            raise ValidationError({'decision': 'Selecciona aprobar o rechazar el pago de prueba.'})
+        if not webpay_is_available():
+            raise MembershipWebpayUnavailable()
+
         with transaction.atomic():
             membership = get_object_or_404(
                 PlanMembership.objects.select_for_update().select_related('club', 'plan'),
@@ -545,23 +599,110 @@ class MembershipWebpaySimulationView(APIView):
             )
             if membership.payment_status == 'PAID':
                 raise ValidationError({'payment_status': 'Este plan ya tiene el pago aprobado.'})
-            approved = request.data['decision'] == 'APPROVE'
+            if (
+                membership.checkout_token
+                and membership.checkout_url
+                and membership.checkout_expires_at
+                and membership.checkout_expires_at > timezone.now()
+            ):
+                checkout = {
+                    'url': membership.checkout_url,
+                    'token': membership.checkout_token,
+                }
+            else:
+                try:
+                    checkout = create_membership_webpay_checkout(membership)
+                except WebpayError as error:
+                    logger.exception('Could not create Transbank checkout for membership %s.', membership.pk)
+                    raise MembershipWebpayUnavailable(str(error)) from error
+        return Response({
+            'checkout_url': checkout['url'],
+            'checkout_token': checkout['token'],
+        })
+
+
+class MembershipWebpayReturnView(APIView):
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, pk):
+        return self.finish(request, pk)
+
+    def get(self, request, pk):
+        return self.finish(request, pk)
+
+    def finish(self, request, pk):
+        token = request.data.get('token_ws') or request.query_params.get('token_ws')
+        cancelled_token = request.data.get('TBK_TOKEN') or request.query_params.get('TBK_TOKEN')
+        cancelled_order = request.data.get('TBK_ORDEN_COMPRA') or request.query_params.get('TBK_ORDEN_COMPRA')
+
+        with transaction.atomic():
+            membership = get_object_or_404(
+                PlanMembership.objects.select_for_update().select_related('club', 'plan'),
+                pk=pk,
+                payment_method='WEBPAY',
+            )
+            if membership.payment_status == 'PAID' and token and token == membership.checkout_token:
+                return webpay_frontend_redirect('success', 'membership', membership.pk)
+            if membership.status != 'PENDING':
+                return webpay_frontend_redirect('error', 'membership', membership.pk)
+
+            if cancelled_token:
+                if cancelled_order != membership.payment_reference or cancelled_token != membership.checkout_token:
+                    return webpay_frontend_redirect('error', 'membership', membership.pk)
+                membership.payment_status = 'REJECTED'
+                membership.checkout_token = ''
+                membership.checkout_expires_at = None
+                membership.save(update_fields=[
+                    'payment_status', 'checkout_token', 'checkout_expires_at', 'updated_at',
+                ])
+                return webpay_frontend_redirect('cancelled', 'membership', membership.pk)
+
+            if not token or token != membership.checkout_token:
+                return webpay_frontend_redirect('error', 'membership', membership.pk)
+            try:
+                response = commit_webpay_transaction(token)
+            except WebpayError:
+                logger.exception('Could not commit Transbank payment for membership %s.', membership.pk)
+                return webpay_frontend_redirect('error', 'membership', membership.pk)
+
+            if not is_matching_webpay_response(
+                response,
+                membership.payment_reference,
+                membership.price_at_signup,
+            ):
+                logger.error('Transbank response did not match membership %s.', membership.pk)
+                return webpay_frontend_redirect('error', 'membership', membership.pk)
+
+            approved = is_approved_webpay_response(
+                response,
+                membership.payment_reference,
+                membership.price_at_signup,
+            )
             membership.payment_status = 'PAID' if approved else 'REJECTED'
-            membership.payment_reference = f'WEBPAY-SIM-MEM-{membership.pk}' if approved else ''
-            membership.save(update_fields=['payment_status', 'payment_reference', 'updated_at'])
+            membership.checkout_expires_at = None
+            if not approved:
+                membership.checkout_token = ''
+            membership.save(update_fields=[
+                'payment_status', 'checkout_token', 'checkout_expires_at', 'updated_at',
+            ])
             Notification.objects.create(
                 club=membership.club,
-                user=request.user,
-                title='Pago de plan Webpay de prueba',
+                user=membership.user,
+                title='Pago Webpay aprobado' if approved else 'Pago Webpay rechazado',
                 message=(
-                    f'El pago de prueba para {membership.plan.name} fue aprobado; el gimnasio debe confirmar la membresía.'
-                    if approved
-                    else f'El pago de prueba para {membership.plan.name} fue rechazado. Puedes intentarlo nuevamente.'
+                    f'Transbank confirmó el pago de {membership.plan.name}; el gimnasio debe aprobar el plan.'
+                    if approved else
+                    f'Transbank rechazó el pago de {membership.plan.name}. Puedes intentarlo nuevamente.'
                 ),
                 notification_type='ALERT',
                 action_url='/store',
             )
-        return Response(MembershipSerializer(membership).data)
+        return webpay_frontend_redirect(
+            'success' if approved else 'rejected',
+            'membership',
+            membership.pk,
+        )
 
 
 class MembershipApprovalDatesSerializer(serializers.Serializer):

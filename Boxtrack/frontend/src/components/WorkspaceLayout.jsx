@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   Bell, CalendarDays, KeyRound, LayoutDashboard, LogOut, Menu, Settings, X,
   Shield, ShieldCheck, Swords, Users, ClipboardCheck, ShoppingBag,
@@ -73,12 +73,17 @@ const visibleNavigation = (user) => {
 
 export function WorkspaceLayout() {
   const { user, logout } = useAuth();
+  const location = useLocation();
   const navigate = useNavigate();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notificationCountError, setNotificationCountError] = useState('');
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(Boolean(user?.must_change_password));
   const fullName = user?.display_name || [user?.first_name, user?.last_name].filter(Boolean).join(' ') || user?.username;
+  const currentNavigation = visibleNavigation(user).find(({ to }) => (
+    location.pathname === to || location.pathname.startsWith(`${to}/`)
+  ));
+  const CurrentSectionIcon = currentNavigation?.icon;
   const avatar = user?.profile_photo
     ? <img src={user.profile_photo} alt="" />
     : (fullName || 'B').slice(0, 1).toUpperCase();
@@ -170,6 +175,10 @@ export function WorkspaceLayout() {
             {mobileMenuOpen ? <X size={21} /> : <Menu size={21} />}
           </button>
           <div className="mobile-brand"><span className="brand-mark">BX</span><strong>BOXTRACK</strong></div>
+          {currentNavigation && <div className="topbar-context" aria-label={`Sección actual: ${currentNavigation.label}`}>
+            {CurrentSectionIcon && <span className="topbar-context-icon"><CurrentSectionIcon size={17} strokeWidth={2} /></span>}
+            <div><small>SECCIÓN ACTUAL</small><strong>{currentNavigation.label}</strong></div>
+          </div>}
           <div className="topbar-club">{user?.is_superuser ? 'Administración global' : user?.club?.name || 'Mi club'}</div>
           {!user?.is_superuser && <NavLink to="/settings" className={({ isActive }) => `icon-button settings-shortcut${isActive ? ' active' : ''}`} aria-label="Abrir configuración" title="Configuración">
             <Settings size={20} />

@@ -142,6 +142,8 @@ SPANISH_COLUMN_NAMES = {
     'payment_reference': 'referencia_pago',
     'webpay_session_id': 'id_sesion_webpay',
     'checkout_url': 'url_pago',
+    'checkout_token': 'token_checkout',
+    'checkout_expires_at': 'vencimiento_checkout',
     'payment_proof': 'comprobante_pago',
     'cancel_at_period_end': 'cancelar_al_final_periodo',
     'proof_status': 'estado_comprobante',

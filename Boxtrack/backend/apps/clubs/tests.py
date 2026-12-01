@@ -1,5 +1,6 @@
 from datetime import timedelta
 from django.core.files.uploadedfile import SimpleUploadedFile
+from unittest.mock import patch
 
 from django.urls import reverse
 from django.utils import timezone
@@ -408,7 +409,7 @@ class PublicClubAndPlanTests(APITestCase):
         self.assertEqual(membership_response.data['status'], 'ACTIVE')
         self.assertEqual(membership_response.data['next_membership']['status'], 'SCHEDULED')
 
-    def test_webpay_simulation_requires_payment_before_admin_approval(self):
+    def test_transbank_payment_must_be_confirmed_before_plan_approval(self):
         athlete_role, _ = Role.objects.get_or_create(name='ATHLETE', defaults={'description': 'Deportista'})
         athlete_user = User.objects.create_user(
             username='webpay-boxer',
@@ -425,13 +426,26 @@ class PublicClubAndPlanTests(APITestCase):
         )
         self.client.force_authenticate(user=athlete_user)
 
-        with override_settings(DEBUG=True):
-            request = self.client.post(
-                reverse('athlete-membership-request'),
-                {'plan': str(self.active_plan.pk), 'payment_method': 'WEBPAY'},
-                format='multipart',
-            )
+        with override_settings(
+            TRANSBANK_WEBPAY_ENV='integration',
+            TRANSBANK_COMMERCE_CODE='597055555532',
+            TRANSBANK_API_KEY='integration-test-key',
+        ):
+            with patch(
+                'apps.clubs.membership_views.create_webpay_transaction',
+                return_value={'token': 'membership-token', 'url': 'https://webpay.example/checkout'},
+            ):
+                request = self.client.post(
+                    reverse('athlete-membership-request'),
+                    {'plan': str(self.active_plan.pk), 'payment_method': 'WEBPAY'},
+                    format='multipart',
+                )
             membership = PlanMembership.objects.get(user=athlete_user)
+            with patch('apps.clubs.membership_views.create_webpay_transaction') as create_checkout:
+                retry_checkout = self.client.post(
+                    reverse('membership-webpay-checkout', kwargs={'pk': membership.pk}),
+                    format='json',
+                )
             self.client.force_authenticate(user=self.admin)
             unpaid_approval = self.client.post(
                 reverse('membership-review', kwargs={'pk': membership.pk}),
@@ -443,18 +457,28 @@ class PublicClubAndPlanTests(APITestCase):
                 format='json',
             )
             self.client.force_authenticate(user=athlete_user)
-            payment = self.client.post(
-                reverse('membership-webpay-simulation', kwargs={'pk': membership.pk}),
-                {'decision': 'APPROVE'},
-                format='json',
-            )
+            with patch('apps.clubs.membership_views.commit_webpay_transaction', return_value={
+                'status': 'AUTHORIZED',
+                'response_code': 0,
+                'buy_order': membership.payment_reference,
+                'amount': str(membership.price_at_signup),
+            }):
+                payment = self.client.post(
+                    reverse('membership-webpay-return', kwargs={'pk': membership.pk}),
+                    {'token_ws': membership.checkout_token},
+                    format='json',
+                )
 
         self.assertEqual(request.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(retry_checkout.status_code, status.HTTP_200_OK)
+        self.assertEqual(retry_checkout.data['checkout_token'], 'membership-token')
+        create_checkout.assert_not_called()
         self.assertFalse(membership.payment_proof)
         self.assertEqual(unpaid_approval.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertEqual(payment.status_code, status.HTTP_200_OK)
-        self.assertEqual(payment.data['payment_status'], 'PAID')
-        self.assertEqual(payment.data['status'], 'PENDING')
+        self.assertEqual(payment.status_code, status.HTTP_302_FOUND)
+        membership.refresh_from_db()
+        self.assertEqual(membership.payment_status, 'PAID')
+        self.assertEqual(membership.status, 'PENDING')
 
     def test_athlete_can_cancel_at_period_end_without_losing_current_access(self):
         athlete_role, _ = Role.objects.get_or_create(name='ATHLETE', defaults={'description': 'Deportista'})
